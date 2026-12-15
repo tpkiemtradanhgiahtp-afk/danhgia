@@ -1046,5 +1046,1490 @@ function evcToday(){
   const t=box.querySelector('.pg-title');if(t)t.insertAdjacentHTML('afterend',h);else box.insertAdjacentHTML('afterbegin',h);
 }
 
-</script></body>
+</script>
+<script id="patch-tv">
+/* ===================== 78 — Tạp vụ tòa nhà (mục con "Tạp vụ" của Đơn vị) =====================
+   Dùng lại đúng luật "Kiểm tra phòng" của buồng phòng:
+     - khu vực = "phòng" trong checklist của đơn vị (checklist.rooms)
+     - phân công theo ngày cho từng khu vực (Kiểm tra phòng → Phân công, lưu hkasg)
+     - tiêu chí (checklist.items) và ảnh bắt buộc (checklist.shots, minPhotos)
+     - hoàn thành khi đủ tiêu chí và đủ ảnh; duyệt theo cấp như buồng phòng
+   Mục này chỉ thêm: quyền tv_do / tv_manage, vai trò "Nhân viên tạp vụ", mục con hiển thị lịch và trạng thái.
+   Ngày có tiệc lưu trên trình duyệt (chỉ đổi hiển thị lịch). Không đổi logic cũ. */
+(function(){
+  /* quyền mới */
+  try{
+    if(!PERMS.some(function(x){return x[0]==='tv_do'})){
+      PERMS.push(['tv_do','🧹 Xem và làm việc tạp vụ'],['tv_manage','🧹 Quản lý tạp vụ (thiết lập khu vực, ngày có tiệc)']);
+    }
+  }catch(e){console.warn('tv perms',e)}
+
+  /* vai trò: admin có đủ quyền; quản lý có tv_manage; "Nhân viên tạp vụ" làm checklist như buồng phòng */
+  try{
+    if(ROLES.admin&&ROLES.admin.perms&&!ROLES.admin.perms.includes('tv_do'))ROLES.admin.perms.push('tv_do','tv_manage');
+    if(ROLES.manager&&ROLES.manager.perms&&!ROLES.manager.perms.includes('tv_manage'))ROLES.manager.perms.push('tv_manage');
+    if(!ROLES.tv_staff)ROLES.tv_staff={label:'🧹 Nhân viên tạp vụ',color:'#0d9488',perms:['tv_do','check_do']};
+    else{
+      ['tv_do','check_do'].forEach(function(p){if(!ROLES.tv_staff.perms.includes(p))ROLES.tv_staff.perms.push(p)});
+    }
+  }catch(e){console.warn('tv roles',e)}
+
+  /* mục con "Tạp vụ" sau "Cơ điện" */
+  try{
+    if(!SUBS.unit.some(function(x){return x[0]==='tv'})){
+      var iMt=SUBS.unit.findIndex(function(x){return x[0]==='mt'});
+      SUBS.unit.splice(iMt<0?SUBS.unit.length:iMt+1,0,['tv','🧹','Tạp vụ',['tv_do','tv_manage']]);
+    }
+  }catch(e){console.warn('tv subs',e)}
+
+  /* ---- dữ liệu mặc định theo thông báo 31/TB-INF và MTCV 12.2026 (anh đối chiếu với bản vẽ) ---- */
+  /* khu vực theo bản vẽ hoàn công HC 3.2026 (KT-01…KT-07); người phụ trách theo thông báo 31/TB-INF.
+     Tầng 5 là gian hàng cho thuê, tầng 7–9 do buồng phòng: không đưa vào tạp vụ. */
+  var TV_ZONE_MAP=[
+    ['Hầm · Sảnh thang máy & cầu thang bộ','cap'],
+    ['Hầm · Bãi đỗ xe & lối xe (ram dốc)','cap'],
+    ['Hầm · Phòng trực bảo vệ & cầu thang thoát hiểm','cap'],
+    ['T1 · Sảnh đón (sảnh trước) & khu coffee','tuyet'],
+    ['T1 · Sảnh chính (sảnh sau) & mái sảnh','tuyet'],
+    ['T1 · Sảnh thang máy & hành lang','tuyet'],
+    ['T1 · WC nam, WC nữ','tuyet'],
+    ['Cầu thang bộ 1→2','tuyet'],
+    ['T2 · Khu ăn & khu cafe tầng 2','hoan'],
+    ['T2 · Sảnh thang máy & hành lang','hoan'],
+    ['T2 · WC nam, WC nữ (2 khu)','hoan'],
+    ['Cầu thang bộ 2→3','hoan'],
+    ['T3 · Sảnh thang máy & hành lang','len'],
+    ['T3 · WC nam, WC nữ','len'],
+    ['Cầu thang bộ 3→4','len'],
+    ['T4 · Hội trường lớn 585 m² (tiệc)','hoan'],
+    ['T4 · Hội trường 345 m²','hoan'],
+    ['T4 · Khu sảnh chờ & phòng soạn','hoan'],
+    ['T4 · Sảnh thang máy & hành lang','hoan'],
+    ['T4 · WC nam, WC nữ','hoan'],
+    ['T4 · Sân ngoài trời & sân lửng','hoan'],
+    ['T6 · Phòng họp & phòng hội thảo','cap'],
+    ['T6 · Phòng làm việc & phòng Tổng giám đốc','cap'],
+    ['T6 · Sảnh thang máy & hành lang','cap'],
+    ['T6 · WC nam, WC nữ','cap'],
+    ['Cầu thang bộ 6→7','cap'],
+    /* hai khu vực chỉ dùng ngày có tiệc: tự giao khi bật "Ngày có tiệc" */
+    ['Tiệc · Khu vực hỗ trợ tiệc','cap'],
+    ['Tiệc · Khu vực rửa bát',['tuyet','hoan','len']]
+  ];
+  var TV_PARTY_ZONES=['Tiệc · Khu vực hỗ trợ tiệc','Tiệc · Khu vực rửa bát'];
+  function tvKeys(r){return Array.isArray(r[1])?r[1]:[r[1]]}
+  var TV_ZONES=TV_ZONE_MAP.map(function(r){return r[0]});
+  /* bộ 11 khu vực cũ: chỉ để nhận ra đơn vị đã thiết lập bằng bản trước */
+  var TV_ZONES_OLD=['Sảnh đón tầng 1 (sảnh trước)','Sảnh chính tầng 1 (sảnh sau)','Cầu thang bộ 1→2','Tầng 2','Cầu thang bộ 2→3','Tầng 3','Cầu thang bộ 3→4','Tầng 4','Tầng 6 (kể cả phòng sảnh tiệc, sân ngoài trời)','Cầu thang bộ 6→7','Tầng hầm'];
+  var TV_UNIT_NAME='Tạp vụ tòa nhà';
+  var TV_ZONES_REMOVED=['T6 · Sân ngoài trời'];   /* tầng 6 không có sân ngoài trời (xác nhận 12/12/2026) */
+  function tvOwnerOf(z){var r=TV_ZONE_MAP.find(function(x){return x[0]===z});return r?tvKeys(r).map(function(k){return TV_STAFF_NAME[TV_STAFF_KEYS.indexOf(k)]}).join(', '):''}
+  var TV_ITEMS=[
+    'Sàn sạch, không rác, không vết bẩn',
+    'Bề mặt (tay vịn, cửa kính, bàn ghế, quầy) sạch, không dấu vân tay',
+    'Nhà vệ sinh công cộng sạch, khô, đủ giấy và xà phòng',
+    'Thùng rác đã thu gom, thay túi mới',
+    'Lối đi, hành lang, cầu thang không vật cản, không nước đọng'
+  ];
+  var TV_SHOTS=[
+    {name:'Toàn cảnh khu vực sau khi làm',note:'Chụp từ đầu khu vực, thấy rõ cả khu'},
+    {name:'Chi tiết sàn và bề mặt',note:'Cận cảnh sàn, tay vịn hoặc bề mặt chính'}
+  ];
+  var TV_ASSIGN=[
+    ['Buồng phòng','Vệ sinh 04 thang máy và toàn bộ khu vực tầng 7, tầng 8, tầng 9'],
+    ['Nguyễn Thị Cáp','Tầng 6 và tầng hầm (cầu thang 6→7)'],
+    ['Nguyễn Thị Len','Tầng 3 (cầu thang 3→4)'],
+    ['Nguyễn Thị Hoàn','Tầng 2 và tầng 4 (cầu thang 2→3)'],
+    ['Hoàng Thị Tuyết','Tầng 1 và toàn bộ khu vực sảnh (cầu thang 1→2)']
+  ];
+  var TV_SLOTS=[
+    {t:'07:00 – 07:30',lbl:'Việc chính đầu giờ',c:['Cửa kính, bàn tiếp tân, ghế chờ, sàn sảnh trước','WC công cộng, hành lang tầng 2','WC công cộng, hành lang tầng 3','WC công cộng, hành lang tầng 6']},
+    {t:'07:30 – 08:30',c:['Sảnh sau tầng 1','Phòng làm việc, văn phòng tầng 2','Phòng làm việc, văn phòng tầng 3','Phòng làm việc, văn phòng tầng 6']},
+    {t:'08:30 – 09:30',dish:1,c:['Cầu thang 1→2','Tầng 4','Cầu thang 3→4','Tầng hầm']},
+    {t:'09:30 – 10:30',c:['Thu gom rác tầng 1','Hoàn thiện tầng 4','Hoàn thiện tầng 3','Cầu thang 6→7']},
+    {t:'10:30 – 11:30',c:['Bổ sung giấy, xà phòng khu sảnh','Tầng 2 và tầng 4','Tầng 3','Hoàn thiện tầng hầm; tầng 6']},
+    {brk:'11:30 – 13:00 · NGHỈ TRƯA'},
+    {t:'13:00 – 13:30',lbl:'Việc chính đầu giờ',c:['Cửa kính, bàn tiếp tân, ghế chờ, sàn sảnh trước','WC công cộng, hành lang tầng 2','WC công cộng, hành lang tầng 3','WC công cộng, hành lang tầng 6']},
+    {t:'13:30 – 14:30',c:['Sảnh sau tầng 1; cầu thang 1→2','Tầng 2 và tầng 4','Tầng 3; cầu thang 3→4','Tầng 6; cầu thang 6→7']},
+    {t:'14:30 – 15:30',dish:1,c:['Thu gom rác; cầu thang 1→2','Hoàn thiện tầng 4 và tầng 2','Hoàn thiện tầng 3; đổ rác','Tầng hầm']},
+    {t:'15:30 – 16:30',c:['Bổ sung vật dụng sảnh, WC tầng 1','Bổ sung vật dụng tầng 2 và 4','Bổ sung vật dụng tầng 3','Bổ sung vật dụng tầng 6; cầu thang 6→7']},
+    {t:'16:30 – 17:00',all:'Tổng vệ sinh khu vực phụ trách; báo cáo quản lý khi kết thúc ca'}
+  ];
+  var TV_DISH=['tuyet','hoan','len'];
+  var TV_STAFF_KEYS=['tuyet','hoan','len','cap'];
+  var TV_STAFF_NAME=['Hoàng Thị Tuyết','Nguyễn Thị Hoàn','Nguyễn Thị Len','Nguyễn Thị Cáp'];
+  var TV_RULES=[
+    'Khi có tiệc, toàn bộ 4 nhân sự được điều động thực hiện công việc tiệc tại các tầng.',
+    'Mrs Tuyết, Mrs Len, Mrs Hoàn làm sớm các việc chủ yếu đầu giờ (07:00 và 13:00).',
+    'Sau đó rửa bát lúc 08:30 và 14:30, làm đến khi xong bát đũa, rồi quay lại công việc thường xuyên.',
+    'Việc hỗ trợ tiệc không làm gián đoạn nhiệm vụ vệ sinh khu vực thường xuyên đã được giao.'
+  ];
+  var TV_REQ=[
+    'Khu vực làm xong phải đủ tiêu chí và đủ ảnh bắt buộc mới được tính là hoàn thành (cùng luật với buồng phòng).',
+    'Nhân sự được phân công chịu trách nhiệm trực tiếp về vệ sinh khu vực phụ trách.',
+    'Không tự ý bỏ vị trí hoặc đổi khu vực khi chưa có đồng ý của quản lý.',
+    'Trưởng bộ phận kiểm tra, giám sát, đánh giá kết quả và báo cáo Ban Quản lý.'
+  ];
+
+  /* ---- lưu cục bộ: chỉ ngày có tiệc ---- */
+  function tvUid(){return curUnitId()||''}
+  function tvDate(){return (S._tvDate)||localToday()}
+  function tvPartyKey(d){return 'dg2_tv_party_'+tvUid()+'_'+d}
+  function tvGet(k,def){try{var v=localStorage.getItem(k);return v==null?def:JSON.parse(v)}catch(e){return def}}
+  function tvPut(k,v){try{localStorage.setItem(k,JSON.stringify(v));return true}catch(e){toast('⚠️ Không lưu được trên máy này');return false}}
+
+  /* ---- quyền ---- */
+  function tvCanMgr(){return !!S.user&&(!!S.user.isAdmin||hasPerm('tv_manage'))}
+
+  /* ---- thao tác ---- */
+  window.tvParty=function(on){
+    if(!tvCanMgr())return toast('🔒 Chỉ quản lý mới bật/tắt ngày có tiệc');
+    if(!tvPut(tvPartyKey(tvDate()),!!on))return;
+    if(on){try{
+      var uid=tvUid(),d=tvDate(),rec=hkAsgRec(uid,d),unit=S.units.find(function(u){return u.id===uid});
+      if(rec&&unit&&unit.tvUnit&&canAssign()){
+        var who=tvWho(uid),zones=(unit.checklist&&unit.checklist.rooms)||[],ch=0,at=nowISO();
+        rec.n=rec.n||{};rec.t=rec.t||{};
+        TV_ZONE_MAP.forEach(function(r){
+          if(TV_PARTY_ZONES.indexOf(r[0])<0||zones.indexOf(r[0])<0||(rec.a&&rec.a[r[0]]))return;
+          var ps=tvKeys(r).map(function(k){return who[k]}).filter(Boolean);if(!ps.length)return;
+          rec.a=rec.a||{};rec.a[r[0]]=ps.length===1?ps[0].id:ps.map(function(p){return p.id});ps.forEach(function(p){rec.n[p.id]=p.name});rec.t[r[0]]=at;ch++;
+        });
+        if(ch){rec.at=at;persist();toast('Đã giao khu vực tiệc theo thông báo')}
+      }
+    }catch(e){console.warn('tv party',e)}}
+    renderTV();
+  };
+  window.tvSetDate=function(v){if(v){S._tvDate=v;renderTV()}};
+  window.tvShift=function(n){
+    var dt=new Date(tvDate()+'T12:00:00');dt.setDate(dt.getDate()+n);
+    S._tvDate=isoLocalDate(dt.toISOString());renderTV();
+  };
+
+  /* Thiết lập khu vực tạp vụ: ghi vào checklist của đơn vị, đúng cấu trúc Kiểm tra phòng */
+  window.tvSetupZones=function(){
+    if(!tvCanMgr())return toast('🔒 Chỉ quản lý mới thiết lập khu vực tạp vụ');
+    var uid=tvUid(),unit=S.units.find(function(u){return u.id===uid});
+    if(!unit)return toast('⚠️ Chọn đơn vị trước');
+    if(!unit.tvUnit)return toast('⚠️ Khu vực tạp vụ chỉ thiết lập ở đơn vị "'+TV_UNIT_NAME+'"');
+    function apply(){
+      var old=unit.checklist||{};
+      unit.checklist=Object.assign({},old,{
+        enabled:true,
+        tv:true,
+        minPhotos:2,
+        stdClean:old.stdClean||30,
+        stdInspect:old.stdInspect||10,
+        rooms:TV_ZONES.slice(),
+        items:TV_ITEMS.map(function(n,i){return {id:'tvi'+(i+1),name:n}}),
+        shots:TV_SHOTS.map(function(s,i){return {id:'tvs'+(i+1),name:s.name,note:s.note}})
+      });
+      persist();
+      try{formSaved()}catch(e){}
+      renderTV();
+      toast('✅ Đã thiết lập '+TV_ZONES.length+' khu vực tạp vụ (cùng luật với buồng phòng)');
+    }
+    if(unit.checklist&&unit.checklist.enabled&&(unit.checklist.rooms||[]).length){
+      delayedConfirm('Thiết lập khu vực tạp vụ','Thay danh sách khu vực, tiêu chí và ảnh bắt buộc của đơn vị này bằng '+TV_ZONES.length+' khu vực theo bản vẽ? Các phiếu đã lưu không bị xoá.',apply);
+    }else apply();
+  };
+
+  function tvUnitRec(){return S.units.find(function(u){return u.tvUnit&&!u.isAdmin})||null}
+  function tvNewChecklist(old){
+    old=old||{};
+    return Object.assign({},old,{enabled:true,tv:true,minPhotos:2,stdClean:old.stdClean||30,stdInspect:old.stdInspect||10,
+      rooms:TV_ZONES.slice(),
+      items:TV_ITEMS.map(function(n,i){return {id:'tvi'+(i+1),name:n}}),
+      shots:TV_SHOTS.map(function(s,i){return {id:'tvs'+(i+1),name:s.name,note:s.note}})});
+  }
+  /* tạo đơn vị riêng "Tạp vụ tòa nhà" (giống thêm đơn vị trong Đơn vị & Tài khoản) */
+  window.tvCreateUnit=function(){
+    if(!tvCanMgr())return toast('🔒 Chỉ quản lý mới tạo đơn vị tạp vụ');
+    var ex=tvUnitRec();if(ex){tvOpenUnit();return}
+    delayedConfirm('Tạo đơn vị tạp vụ','Tạo đơn vị "'+TV_UNIT_NAME+'" với '+TV_ZONES.length+' khu vực theo bản vẽ? Đơn vị mới hiện trong danh sách chọn đơn vị.',function(){
+      var code='TAPVU',n=2;while(S.units.some(function(u){return u.code===code}))code='TAPVU'+(n++);
+      var u={id:'u_'+Date.now(),code:code,name:TV_UNIT_NAME,biz:'office',manager:'',phone:'',isAdmin:false,tvUnit:true,checklist:tvNewChecklist()};
+      S.units.push(u);
+      try{seedCriteria(u.id,u.biz,S.month)}catch(e){}
+      persist();
+      try{renderUnits()}catch(e){}
+      toast('✅ Đã tạo đơn vị '+TV_UNIT_NAME);
+      tvOpenUnit();
+    });
+  };
+  window.tvOpenUnit=function(){
+    var u=tvUnitRec();if(!u)return toast('⚠️ Chưa có đơn vị '+TV_UNIT_NAME);
+    try{S.curUnit=u.id;var sel=document.getElementById('sideUnitSel');if(sel)sel.value=u.id}catch(e){}
+    try{openUnit(u.id,'tv')}catch(e){try{goTab('unit','tv')}catch(e2){}}
+    try{renderSide()}catch(e){}
+  };
+  /* gỡ khu vực tạp vụ đã lỡ thiết lập vào đơn vị khác (bản trước) */
+  window.tvRemoveFromUnit=function(){
+    if(!tvCanMgr())return toast('🔒 Chỉ quản lý mới làm việc này');
+    var uid=tvUid(),unit=S.units.find(function(u){return u.id===uid});
+    if(!unit||unit.tvUnit||!tvIsZoneUnit(uid))return;
+    delayedConfirm('Gỡ khu vực tạp vụ','Gỡ danh sách khu vực tạp vụ khỏi đơn vị "'+unit.name+'" và tắt Kiểm tra phòng của đơn vị này? Phân công và phiếu cũ (nếu có) vẫn giữ.',function(){
+      var c=Object.assign({},unit.checklist||{});
+      delete c.tv;c.enabled=false;c.rooms=[];c.items=[];c.shots=[];
+      unit.checklist=c;persist();try{formSaved()}catch(e){}
+      toast('✅ Đã gỡ khu vực tạp vụ khỏi '+unit.name);renderTV();
+    });
+  };
+  /* tìm tài khoản 4 nhân sự theo tên cuối (Tuyết, Hoàn, Len, Cáp) */
+  function tvWho(uid){
+    var staff=[];try{staff=hkStaff(uid)}catch(e){}
+    var who={};
+    TV_STAFF_KEYS.forEach(function(k){
+      var m=staff.filter(function(s){var w=tvFold(s.name).split(/\s+/);return w[w.length-1]===k});
+      if(m.length===1)who[k]={id:m[0].id,name:m[0].name};
+    });
+    return who;
+  }
+  /* tự phân công theo thông báo cho ngày chưa có phân công (hôm nay trở đi), chỉ khi người đang dùng có quyền phân công.
+     Ghi đúng cấu trúc bản ghi của Phân công dọn khu vực; quản lý vẫn sửa được như thường. */
+  function tvEnsureAsg(uid,date){
+    try{
+      var unit=S.units.find(function(u){return u.id===uid});
+      if(!unit||!unit.tvUnit||!S.user)return false;
+      if(!canAssign())return false;
+      if(!date||date<localToday())return false;
+      var ex=hkAsgRec(uid,date);
+      if(ex)return tvRepairAsg(unit,ex);
+      var zones=(unit.checklist&&unit.checklist.rooms)||[];if(!zones.length)return false;
+      var who=tvWho(uid);if(!Object.keys(who).length)return false;
+      var a={},n={},t={},at=nowISO(),party=!!tvGet('dg2_tv_party_'+uid+'_'+date,false);
+      TV_ZONE_MAP.forEach(function(r){
+        if(zones.indexOf(r[0])<0)return;
+        if(TV_PARTY_ZONES.indexOf(r[0])>=0&&!party)return;
+        var ps=tvKeys(r).map(function(k){return who[k]}).filter(Boolean);if(!ps.length)return;
+        a[r[0]]=ps.length===1?ps[0].id:ps.map(function(p){return p.id});ps.forEach(function(p){n[p.id]=p.name});t[r[0]]=at;
+      });
+      if(!Object.keys(a).length)return false;
+      S.hkasg=(S.hkasg||[]).filter(function(x){return x.id!=='hka_'+uid+'_'+date});
+      S.hkasg.push({id:'hka_'+uid+'_'+date,unitId:uid,date:date,a:a,n:n,t:t,by:S.user.name+' (tự động theo thông báo)',at:at});
+      persist();
+      return true;
+    }catch(e){console.warn('tv asg',e);return false}
+  }
+  window.tvEnsureAsg=tvEnsureAsg;
+  /* Sửa bản phân công đã lưu mà còn giao cho tài khoản chung "TK <đơn vị>" (lưu khi chưa có tài khoản nhân viên)
+     hoặc cho tài khoản không còn: khu vực đó trả về người phụ trách theo thông báo. Giao cho người thật thì giữ nguyên. */
+  function tvRepairAsg(unit,rec){
+    try{
+      var who=tvWho(unit.id);if(!Object.keys(who).length)return false;
+      var real={};(S.users||[]).forEach(function(u){if(u.active!==false)real[u.id]=1});
+      var party=!!tvGet('dg2_tv_party_'+unit.id+'_'+rec.date,false),zones=(unit.checklist&&unit.checklist.rooms)||[],k=0,now=nowISO();
+      rec.n=rec.n||{};rec.t=rec.t||{};rec.a=rec.a||{};
+      TV_ZONE_MAP.forEach(function(r){
+        var z=r[0];if(zones.indexOf(z)<0)return;
+        var ids=asgIds(rec,z),bad=ids.filter(function(i){return !real[i]});
+        if(!bad.length)return;
+        var keep=ids.filter(function(i){return real[i]});
+        if(!keep.length&&TV_PARTY_ZONES.indexOf(z)>=0&&!party){delete rec.a[z];k++;return}
+        if(!keep.length)keep=tvKeys(r).map(function(x){return who[x]}).filter(Boolean).map(function(p){rec.n[p.id]=p.name;return p.id});
+        asgPut(rec.a,z,keep);rec.t[z]=now;k++;
+      });
+      if(!k)return false;
+      Object.keys(rec.n).forEach(function(i){if(!real[i])delete rec.n[i]});
+      rec.at=now;rec.by=S.user.name+' (sửa theo thông báo)';
+      persist();return true;
+    }catch(e){console.warn('tv repair',e);return false}
+  }
+  /* người phụ trách hiện tại của khu vực: theo phân công của ngày, không có thì theo thông báo */
+  function tvOwnerNow(z){
+    try{
+      var uid=curUnitId(),date=(document.getElementById('pg-today')&&document.getElementById('pg-today').offsetParent)?localToday():(S._chkDate||localToday());
+      var rec=hkAsgRec(uid,date),ids=rec?asgIds(rec,z):[];
+      if(ids.length)return ids.map(function(i){return (rec.n||{})[i]||'?'}).join(', ');
+      if(rec)return 'chưa giao';
+    }catch(e){}
+    return tvOwnerOf(z);
+  }
+  /* điền sẵn phân công theo thông báo vào hộp Phân công dọn khu vực; người dùng xem lại rồi bấm Lưu */
+  function tvFold(s){return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[đĐ]/g,'d').toLowerCase()}
+  window.tvAutoAssign=function(){
+    try{if(!canAssign())return toast('🔒 Bạn không có quyền phân công')}catch(e){}
+    var uid=tvUid(),who={},w0=tvWho(uid);
+    Object.keys(w0).forEach(function(k){who[k]=w0[k].id});
+    var missing=TV_STAFF_KEYS.filter(function(k){return !who[k]}).map(function(k){return TV_STAFF_NAME[TV_STAFF_KEYS.indexOf(k)]});
+    S._chkDate=tvDate();
+    goSub('unit','checks');
+    openAsg();
+    var ed=S._asgEd;if(!ed)return;
+    var zones=(chkCfg(uid)||{}).rooms||[];
+    var partyOn=!!tvGet(tvPartyKey(tvDate()),false);
+    TV_ZONE_MAP.forEach(function(r){
+      if(zones.indexOf(r[0])<0||(TV_PARTY_ZONES.indexOf(r[0])>=0&&!partyOn))return;
+      var ids=tvKeys(r).map(function(k){return who[k]}).filter(Boolean);
+      if(ids.length){ed.a[r[0]]=ids;ids.forEach(function(i){ed.on.add(i)})}
+    });
+    renderAsg();
+    toast(missing.length?'⚠️ Chưa tìm thấy tài khoản: '+missing.join(', ')+'. Kiểm tra rồi bấm Lưu phân công':'Đã điền theo thông báo. Kiểm tra rồi bấm Lưu phân công');
+  };
+
+  /* ===== Lãnh đạo giao việc trực tiếp =====
+     Lưu trong bản ghi phân công của ngày (S.hkasg, trường lv, dạng {id: việc}) nên đồng bộ như phân công
+     và nhân viên sửa trạng thái được như khi báo dọn xong. */
+  var TV_LV_ST={nw:['Mới giao','#2563eb'],dg:['Đang làm','#b45309'],dn:['Báo xong','#7c3aed'],ok:['Đã xác nhận','#059669'],cx:['Đã huỷ','#64748b']};
+  function tvCanLead(){try{return tvCanMgr()||canAssign()||hasPerm('check_lv3')}catch(e){return tvCanMgr()}}
+  function tvLvRec(uid,date,create){
+    var rec=hkAsgRec(uid,date);
+    if(!rec&&create){rec={id:'hka_'+uid+'_'+date,unitId:uid,date:date,a:{},n:{},t:{},by:S.user.name,at:nowISO()};S.hkasg=S.hkasg||[];S.hkasg.push(rec)}
+    return rec;
+  }
+  function tvLvList(uid,date){var r=hkAsgRec(uid,date);return r&&r.lv?Object.keys(r.lv).map(function(k){return r.lv[k]}).filter(Boolean).sort(function(a,b){return (a.at||'')<(b.at||'')?1:-1}):[]}
+  function tvLvPeople(uid){
+    var st=[];try{st=hkStaff(uid).filter(function(s){return s.id!==uid})}catch(e){}
+    if(!st.length)st=TV_STAFF_NAME.map(function(n){return {id:'n:'+n,name:n}});
+    return st;
+  }
+  function tvLvMine(t){return !!S.user&&(t.to||[]).indexOf(S.user.id)>=0}
+  window.tvLvAdd=function(){
+    if(!tvCanLead())return toast('🔒 Chỉ lãnh đạo / quản lý mới giao việc');
+    var uid=tvUid(),d=tvDate(),g=function(id){var el=document.getElementById(id);return el?el.value.trim():''};
+    var txt=g('tvLvTxt');if(!txt)return toast('⚠️ Nhập nội dung công việc');
+    var to=g('tvLvTo'),ppl=tvLvPeople(uid),ids=to==='*'?ppl.map(function(p){return p.id}):[to];
+    if(!ids.length||!ids[0])return toast('⚠️ Chọn người nhận việc');
+    var toN={};ids.forEach(function(i){var p=ppl.find(function(x){return x.id===i});toN[i]=p?p.name:i});
+    var rec=tvLvRec(uid,d,true),id='lv'+Date.now().toString(36);
+    rec.lv=rec.lv||{};
+    rec.lv[id]={id:id,txt:txt,zone:g('tvLvZone'),due:g('tvLvDue'),pri:g('tvLvPri'),to:ids,toN:toN,st:'nw',by:S.user.name,byId:S.user.id,at:nowISO()};
+    persist();renderTV();toast('✅ Đã giao việc cho '+Object.keys(toN).map(function(k){return toN[k]}).join(', '));
+  };
+  window.tvLvSet=function(id,st){
+    var uid=tvUid(),d=tvDate(),rec=hkAsgRec(uid,d),t=rec&&rec.lv&&rec.lv[id];if(!t)return;
+    var lead=tvCanLead(),mine=tvLvMine(t);
+    if((st==='dg'||st==='dn')&&!(mine||lead))return toast('🔒 Việc này không giao cho bạn');
+    if((st==='ok'||st==='cx'||st==='nw')&&!lead)return toast('🔒 Chỉ người giao việc / quản lý mới xác nhận');
+    var now=nowISO();t.st=st;
+    if(st==='dg'){t.dgAt=now;t.dgBy=S.user.name}
+    if(st==='dn'){t.dnAt=now;t.dnBy=S.user.name;var nt=document.getElementById('tvLvNote_'+id);if(nt&&nt.value.trim())t.note=nt.value.trim()}
+    if(st==='ok'){t.okAt=now;t.okBy=S.user.name}
+    if(st==='cx'){t.cxAt=now;t.cxBy=S.user.name}
+    rec.at=now;persist();renderTV();
+  };
+  function tvLvHtml(uid,d,zones){
+    var lead=tvCanLead(),list=tvLvList(uid,d),ppl=tvLvPeople(uid);
+    var hm=function(s){return s?String(s).slice(11,16):''};
+    var form=lead?(
+      '<div class="tv-lvf">'+
+      '<input id="tvLvTxt" class="tv-in tv-grow" placeholder="Nội dung việc cần làm, VD: Lau kính sảnh đón trước 9h đón đoàn khách" maxlength="300">'+
+      '<select id="tvLvTo" class="tv-in"><option value="">— Giao cho —</option><option value="*">Cả tổ tạp vụ</option>'+ppl.map(function(p){return '<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>'}).join('')+'</select>'+
+      '<select id="tvLvZone" class="tv-in"><option value="">Khu vực (không bắt buộc)</option>'+zones.map(function(z){return '<option>'+esc(z)+'</option>'}).join('')+'</select>'+
+      '<label class="tv-lvl">Hạn <input id="tvLvDue" type="time" class="tv-in"></label>'+
+      '<select id="tvLvPri" class="tv-in"><option value="">Bình thường</option><option value="gap">Gấp</option></select>'+
+      '<button class="btn btn-pri btn-sm" onclick="tvLvAdd()">Giao việc</button></div>'):'';
+    var rows=list.map(function(t){
+      var s=TV_LV_ST[t.st]||TV_LV_ST.nw,mine=tvLvMine(t),names=Object.keys(t.toN||{}).map(function(k){return t.toN[k]}).join(', ');
+      var act='';
+      if(mine||lead){
+        if(t.st==='nw')act+='<button class="btn btn-ghost btn-sm" onclick="tvLvSet(\''+t.id+'\',\'dg\')">Nhận việc</button>';
+        if(t.st==='nw'||t.st==='dg')act+='<input id="tvLvNote_'+t.id+'" class="tv-in tv-note" placeholder="Ghi chú khi xong"><button class="btn btn-pri btn-sm" onclick="tvLvSet(\''+t.id+'\',\'dn\')">Báo xong</button>';
+      }
+      if(lead){
+        if(t.st==='dn')act+='<button class="btn btn-pri btn-sm" onclick="tvLvSet(\''+t.id+'\',\'ok\')">Xác nhận đạt</button><button class="btn btn-ghost btn-sm" onclick="tvLvSet(\''+t.id+'\',\'dg\')">Yêu cầu làm lại</button>';
+        if(t.st!=='ok'&&t.st!=='cx')act+='<button class="btn btn-ghost btn-sm" onclick="tvLvSet(\''+t.id+'\',\'cx\')">Huỷ</button>';
+      }
+      var trail=[t.dgAt?'nhận '+hm(t.dgAt):'',t.dnAt?'xong '+hm(t.dnAt)+(t.dnBy?' ('+esc(t.dnBy)+')':''):'',t.okAt?'xác nhận '+hm(t.okAt)+' · '+esc(t.okBy||''):''].filter(Boolean).join(' → ');
+      return '<div class="tv-lv'+(mine&&t.st!=='ok'&&t.st!=='cx'?' mine':'')+(t.st==='ok'||t.st==='cx'?' closed':'')+'">'+
+        '<div class="tv-lvh"><span class="tv-lvs" style="--sc:'+s[1]+'">'+s[0]+'</span>'+(t.pri==='gap'?'<span class="tv-gap">GẤP</span>':'')+
+        '<b>'+esc(t.txt)+'</b></div>'+
+        '<div class="tv-sub">Giao cho <b>'+esc(names)+'</b>'+(t.zone?' · '+esc(t.zone):'')+(t.due?' · hạn '+esc(t.due):'')+' · '+esc(t.by||'')+' giao lúc '+hm(t.at)+(trail?' · '+trail:'')+(t.note?' · Ghi chú: '+esc(t.note):'')+'</div>'+
+        (act?'<div class="tv-lva">'+act+'</div>':'')+'</div>';
+    }).join('');
+    var open=list.filter(function(t){return t.st!=='ok'&&t.st!=='cx'}).length;
+    return '<div class="card"><div class="tv-sec">Việc Lãnh đạo giao trực tiếp — '+esc(d)+(open?' · <span class="tv-dish">'+open+' việc đang mở</span>':'')+'</div>'+
+      form+(rows||'<div class="tv-sub">Chưa có việc giao thêm trong ngày.</div>')+
+      '<div class="tv-sub" style="margin-top:8px">Người nhận bấm Nhận việc → Báo xong; người giao bấm Xác nhận đạt hoặc Yêu cầu làm lại. Việc gắn khu vực vẫn phải chụp ảnh khu vực ở Kiểm tra khu vực như thường lệ.</div></div>';
+  }
+
+  /* ===== Chọn nhân sự cho khu vực ngày tiệc (thêm / bớt người bằng nút) =====
+     Ghi thẳng vào bản ghi phân công của ngày (cùng cấu trúc Phân công dọn khu vực). */
+  function tvPickPeople(uid,rec,zone){
+    var team=tvLvPeople(uid).filter(function(p){return p.id.indexOf('n:')!==0}),ids=rec?asgIds(rec,zone):[],seen={};
+    team.forEach(function(p){seen[p.id]=1});
+    var extra=ids.filter(function(i){return !seen[i]}).map(function(i){var u=(S.users||[]).find(function(x){return x.id===i});return {id:i,name:u?(u.fullName||u.username):((rec.n||{})[i]||i),out:1}});
+    var others=(S.users||[]).filter(function(u){return u.active!==false&&u.role!=='admin'&&!seen[u.id]&&ids.indexOf(u.id)<0}).map(function(u){return {id:u.id,name:u.fullName||u.username}});
+    return {team:team.concat(extra),others:others,ids:ids};
+  }
+  function tvPickHtml(uid,date,zone,compact){
+    var rec=hkAsgRec(uid,date),d=tvPickPeople(uid,rec,zone),can=canAssign(),za=esc(zone).replace(/'/g,'&#39;');
+    var chips=d.team.map(function(p){
+      var on=d.ids.indexOf(p.id)>=0;
+      return '<button type="button" class="tv-pk'+(on?' on':'')+'" '+(can?'':'disabled ')+'aria-pressed="'+on+'" onclick="tvPickToggle(\''+esc(uid)+'\',\''+esc(date)+'\',\''+za+'\',\''+esc(p.id)+'\')">'+(on?'✓ ':'+ ')+esc(p.name)+(p.out?' <small>(ngoài tổ)</small>':'')+'</button>';
+    }).join('');
+    var add=can&&d.others.length?'<select class="tv-in tv-pkadd" onchange="if(this.value)tvPickToggle(\''+esc(uid)+'\',\''+esc(date)+'\',\''+za+'\',this.value)"><option value="">+ Thêm người ngoài tổ…</option>'+d.others.map(function(p){return '<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>'}).join('')+'</select>':'';
+    var name=compact?'Người phụ trách':zone.replace(/^Tiệc · /,'');
+    return '<div class="tv-pkrow"><div class="tv-pkh"><b>'+esc(name)+'</b><span class="tv-sub">'+d.ids.length+' người</span></div><div class="tv-pkl">'+chips+add+'</div>'+
+      (can?'':'<div class="tv-sub">Chỉ quản lý / người phân công mới thêm bớt được.</div>')+'</div>';
+  }
+  window.tvPickToggle=function(uid,date,zone,id){
+    if(!canAssign())return toast('🔒 Bạn không có quyền phân công');
+    var rec=hkAsgRec(uid,date);
+    if(!rec){try{tvEnsureAsg(uid,date)}catch(e){}rec=hkAsgRec(uid,date)}  /* có sẵn phân công theo thông báo trước, rồi mới thêm bớt */
+    if(!rec){rec={id:'hka_'+uid+'_'+date,unitId:uid,date:date,a:{},n:{},t:{},by:S.user.name,at:nowISO()};S.hkasg=S.hkasg||[];S.hkasg.push(rec)}
+    rec.a=rec.a||{};rec.n=rec.n||{};rec.t=rec.t||{};
+    var ids=asgIds(rec,zone),i=ids.indexOf(id),now=nowISO();
+    if(i>=0)ids.splice(i,1);else{ids.push(id);var u=(S.users||[]).find(function(x){return x.id===id});rec.n[id]=u?(u.fullName||u.username):(rec.n[id]||id)}
+    asgPut(rec.a,zone,ids);rec.t[zone]=now;rec.at=now;rec.by=S.user.name;
+    persist();
+    try{if(document.getElementById('sub-tv')&&document.getElementById('sub-tv').offsetParent)renderTV()}catch(e){}
+    try{if(document.getElementById('sub-checks')&&document.getElementById('sub-checks').offsetParent)renderChecks()}catch(e){}
+    try{var bx=document.getElementById('tvPickBox');if(bx){bx.remove();tvPickInModal()}}catch(e){}
+  };
+  /* thay người vắng mặt: chuyển mọi khu vực của một người trong ngày sang người khác */
+  window.tvSwap=function(uid,date){
+    if(!canAssign())return toast('🔒 Bạn không có quyền phân công');
+    var f=(document.getElementById('tvSwFrom')||{}).value,t=(document.getElementById('tvSwTo')||{}).value;
+    if(!f||!t)return toast('⚠️ Chọn người vắng và người thay');
+    if(f===t)return toast('⚠️ Người thay phải khác người vắng');
+    var rec=hkAsgRec(uid,date);if(!rec){try{tvEnsureAsg(uid,date)}catch(e){}rec=hkAsgRec(uid,date)}
+    if(!rec)return toast('Chưa có phân công ngày này');
+    var u=(S.users||[]).find(function(x){return x.id===t}),now=nowISO(),k=0;
+    rec.n=rec.n||{};rec.t=rec.t||{};
+    Object.keys(rec.a||{}).forEach(function(z){var ids=asgIds(rec,z),i=ids.indexOf(f);if(i<0)return;ids.splice(i,1);if(ids.indexOf(t)<0)ids.push(t);asgPut(rec.a,z,ids);rec.t[z]=now;k++});
+    if(!k)return toast('Người này không có khu vực nào trong ngày');
+    rec.n[t]=u?(u.fullName||u.username):(rec.n[t]||t);rec.at=now;rec.by=S.user.name;
+    persist();renderTV();toast('✅ Đã chuyển '+k+' khu vực của '+((rec.n||{})[f]||'người vắng')+' sang '+rec.n[t]);
+  };
+  function tvSwapHtml(uid,date){
+    if(!canAssign())return '';
+    var rec=hkAsgRec(uid,date),have={};
+    Object.keys((rec&&rec.a)||{}).forEach(function(z){asgIds(rec,z).forEach(function(i){have[i]=(have[i]||0)+1})});
+    var from=Object.keys(have).map(function(i){return '<option value="'+esc(i)+'">'+esc((rec.n||{})[i]||i)+' ('+have[i]+' khu vực)</option>'}).join('');
+    var team=tvLvPeople(uid).filter(function(p){return p.id.indexOf('n:')!==0}),seen={};team.forEach(function(p){seen[p.id]=1});
+    var others=(S.users||[]).filter(function(u){return u.active!==false&&u.role!=='admin'&&!seen[u.id]});
+    var to=team.map(function(p){return '<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>'}).join('')+
+      (others.length?'<optgroup label="Ngoài tổ">'+others.map(function(u){return '<option value="'+esc(u.id)+'">'+esc(u.fullName||u.username)+'</option>'}).join('')+'</optgroup>':'');
+    return '<div class="card"><div class="tv-sec">Thay người vắng mặt — '+esc(date)+'</div>'+
+      (from?'<div class="tv-swap"><select id="tvSwFrom" class="tv-in"><option value="">— Người vắng —</option>'+from+'</select><span>→</span>'+
+      '<select id="tvSwTo" class="tv-in"><option value="">— Người thay —</option>'+to+'</select>'+
+      '<button class="btn btn-pri btn-sm" onclick="tvSwap(\''+esc(uid)+'\',\''+esc(date)+'\')">Chuyển khu vực</button></div>'+
+      '<div class="tv-sub" style="margin-top:8px">Chuyển tất cả khu vực trong ngày của người vắng sang người thay. Muốn đổi từng khu vực: mở thẻ khu vực ở Kiểm tra khu vực, bấm tên để thêm bớt.</div>'
+      :'<div class="tv-sub">Chưa có phân công trong ngày.</div>')+'</div>';
+  }
+  /* trong phiếu khu vực ngày tiệc: hiện bộ chọn nhân sự ở đầu phiếu */
+  function tvPickInModal(){
+    var md=document.getElementById('chkModal'),bd=document.getElementById('chkModalBd'),c=S._chk;
+    if(!md||!bd||!c||!c.room||!md.classList.contains('show'))return;
+    if(document.getElementById('tvPickBox'))return;
+    var un=S.units.find(function(u){return u.id===c.unitId});
+    if(!un||!un.tvUnit||((un.checklist||{}).rooms||[]).indexOf(c.room)<0)return;
+    var isParty=TV_PARTY_ZONES.indexOf(c.room)>=0;
+    if(!isParty&&!canAssign())return;   /* khu vực thường: chỉ quản lý / người phân công thấy để đổi người */
+    var date=c.date||S._chkDate||localToday(),box=document.createElement('div');
+    box.id='tvPickBox';box.className='tv-pkbox';
+    box.innerHTML='<div class="tv-pkt">👥 Nhân sự '+(isParty?(c.room.indexOf('hỗ trợ')>=0?'hỗ trợ tiệc':'rửa bát'):'khu vực')+' — '+esc(date)+'</div>'+
+      (isParty?'':'<div class="tv-sub" style="margin:2px 0 4px">Người phụ trách vắng: bấm bỏ tên người đó, chọn người thay.</div>')+tvPickHtml(c.unitId,date,c.room,true);
+    if(!isParty)box.classList.add('tv-pkbox-n');
+    bd.insertBefore(box,bd.firstChild);
+  }
+
+  function tvStatusLabel(c){
+    if(!c)return '<span style="color:var(--muted)">Chưa làm</span>';
+    var m={cleaning:'Đang làm',approved:'Đã duyệt',redo:'Làm lại'};
+    var t=m[c.status]||c.status||'Đã ghi';
+    var ok=c.status==='approved';
+    return '<span style="font-weight:700;color:'+(ok?'#059669':'#b45309')+'">'+esc(t)+'</span>';
+  }
+  function tvNames(uid,d,zone){
+    var rec=hkAsgRec(uid,d);
+    var ids=asgIds(rec,zone);
+    if(!ids.length){var o=tvOwnerOf(zone);return o?esc(o)+' <span class="tv-sub">(theo thông báo, chưa có tài khoản)</span>':'<span style="color:var(--muted)">Chưa phân công</span>'}
+    return ids.map(function(id){
+      var u=(S.users||[]).find(function(x){return x.id===id});
+      return esc(u?(u.fullName||u.username):id);
+    }).join(', ');
+  }
+
+  /* ---- hiển thị ---- */
+  window.renderTV=function(){
+    var host=document.getElementById('sub-tv');if(!host)return;
+    var uid=tvUid();
+    if(!uid){host.innerHTML='<div class="card" style="padding:24px;text-align:center;color:var(--muted)">Chọn đơn vị ở trên để xem tạp vụ.</div>';return}
+    var d=tvDate(),party=!!tvGet(tvPartyKey(d),false),mgr=tvCanMgr();
+    tvEnsureAsg(uid,d);
+    var unit=S.units.find(function(u){return u.id===uid})||{};
+    var cfg=unit.checklist||{},zones=cfg.rooms||[],ready=!!cfg.enabled&&zones.length>0;
+    var minP=cfg.minPhotos||2;
+
+    var tvu=tvUnitRec(),isTvUnit=!!unit.tvUnit,banner='';
+    /* bỏ khu vực đã loại khỏi bản vẽ (chỉ quản lý, chỉ đơn vị tạp vụ) */
+    if(isTvUnit&&mgr&&ready&&TV_PARTY_ZONES.some(function(z){return zones.indexOf(z)<0})){
+      unit.checklist.rooms=zones.concat(TV_PARTY_ZONES.filter(function(z){return zones.indexOf(z)<0}));zones=unit.checklist.rooms;
+      try{persist()}catch(e){}
+    }
+    if(isTvUnit&&mgr&&zones.some(function(z){return TV_ZONES_REMOVED.indexOf(z)>=0})){
+      unit.checklist.rooms=zones.filter(function(z){return TV_ZONES_REMOVED.indexOf(z)<0});zones=unit.checklist.rooms;
+      try{persist()}catch(e){}
+    }
+    if(!tvu){
+      banner='<div class="card" style="border-left:4px solid #b45309"><b>Chưa có đơn vị "'+TV_UNIT_NAME+'".</b> Khu vực, phân công và ảnh của tạp vụ nằm trong đơn vị riêng này. '+
+        (mgr?'<button class="btn btn-pri btn-sm" style="margin-left:8px" onclick="tvCreateUnit()">Tạo đơn vị '+TV_UNIT_NAME+'</button>':'<span style="color:var(--muted)">Nhờ quản lý tạo.</span>')+'</div>';
+    }else if(!isTvUnit){
+      banner='<div class="card" style="border-left:4px solid #2563eb">Đang xem đơn vị <b>'+esc(unit.name||'')+'</b>. Khu vực tạp vụ nằm ở đơn vị <b>'+esc(tvu.name)+'</b>. '+
+        '<button class="btn btn-pri btn-sm" style="margin-left:8px" onclick="tvOpenUnit()">Mở đơn vị '+esc(tvu.name)+'</button></div>';
+    }else if(!ready||zones.length!==TV_ZONES.length||zones.some(function(z){return TV_ZONES.indexOf(z)<0})){
+      banner='<div class="card" style="border-left:4px solid #b45309"><b>Danh sách khu vực chưa theo bản vẽ mới ('+TV_ZONES.length+' khu vực).</b> '+
+        (mgr?'<button class="btn btn-pri btn-sm" style="margin-left:8px" onclick="tvSetupZones()">Cập nhật khu vực theo bản vẽ</button>':'')+'</div>';
+    }
+    if(!isTvUnit&&tvIsZoneUnit(uid)&&mgr){
+      banner+='<div class="card" style="border-left:4px solid #b45309">Đơn vị <b>'+esc(unit.name||'')+'</b> đang giữ khu vực tạp vụ từ bản trước. '+
+        '<button class="btn btn-ghost btn-sm" style="margin-left:8px" onclick="tvRemoveFromUnit()">Gỡ khu vực khỏi đơn vị này</button></div>';
+    }
+    if(!isTvUnit){zones=[];}
+
+    var zoneRows=zones.map(function(z){
+      var c=null;
+      try{c=chkLatest(uid,z)}catch(e){c=null}
+      var ph=c&&c.photos?c.photos.length:0;
+      var shotsDone=c&&c.ptag?c.ptag.length:0;
+      return '<tr><td><b>'+esc(z)+'</b></td><td>'+tvNames(uid,d,z)+'</td><td>'+tvStatusLabel(c)+'</td>'+
+        '<td>'+ph+' ảnh · '+shotsDone+'/'+(cfg.shots||[]).length+' ảnh bắt buộc'+(ph<minP?' <span style="color:#b45309">(tối thiểu '+minP+')</span>':'')+'</td></tr>';
+    }).join('');
+
+    var schedRows='';
+    TV_SLOTS.forEach(function(s){
+      if(s.brk){schedRows+='<tr class="tv-brk"><td colspan="5">'+esc(s.brk)+'</td></tr>';return}
+      if(s.all){schedRows+='<tr><td class="tv-time">'+esc(s.t)+'</td><td colspan="4">'+esc(s.all)+'</td></tr>';return}
+      var cells=TV_STAFF_KEYS.map(function(k,i){
+        var isDish=TV_DISH.indexOf(k)>=0;
+        var txt=s.c[i]||'';
+        if(s.dish&&party){
+          if(isDish)return '<td class="tv-dishcell"><b class="tv-dish">RỬA BÁT, ĐŨA TIỆC</b><div class="tv-sub">làm đến khi xong bát đũa</div></td>';
+          if(k==='cap')return '<td><b class="tv-dish2">Hỗ trợ việc tiệc theo phân công</b><div class="tv-sub">Thường xuyên: '+esc(txt)+'</div></td>';
+        }
+        var note=(s.dish&&!party&&isDish)?'<div class="tv-sub">Ngày có tiệc: rửa bát</div>':'';
+        return '<td>'+esc(txt)+note+'</td>';
+      }).join('');
+      schedRows+='<tr><td class="tv-time">'+esc(s.t)+(s.lbl?'<div class="tv-sub">'+esc(s.lbl)+'</div>':'')+'</td>'+cells+'</tr>';
+    });
+
+    var html=
+     '<div class="tv-wrap">'+
+     '<div class="card tv-head"><div><div class="tv-title">🧹 Tạp vụ tòa nhà</div>'+
+     '<div class="tv-sub">Khu vực, phân công và hoàn thành cùng luật với buồng phòng. Ảnh bắt buộc trước khi duyệt.</div></div>'+
+     '<div class="tv-ctl"><button class="btn btn-ghost btn-sm" onclick="tvShift(-1)">◀</button>'+
+     '<input type="date" value="'+esc(d)+'" onchange="tvSetDate(this.value)">'+
+     '<button class="btn btn-ghost btn-sm" onclick="tvShift(1)">▶</button>'+
+     '<label class="tv-party"><input type="checkbox" '+(party?'checked ':'')+(mgr?'':'disabled ')+'onchange="tvParty(this.checked)"> Ngày có tiệc</label>'+
+     '<button class="btn btn-ghost btn-sm" onclick="goTab(\'unit\',\'checks\')">Mở Kiểm tra khu vực</button>'+
+     (isTvUnit?'<button class="btn btn-ghost btn-sm" onclick="tvAutoAssign()">Phân công theo thông báo</button>':'')+
+     (mgr&&isTvUnit?'<button class="btn btn-ghost btn-sm" onclick="tvSetupZones()">Thiết lập khu vực</button>':'')+
+     '</div></div>'+banner+
+     (isTvUnit&&party?'<div class="card"><div class="tv-sec">Nhân sự ngày tiệc — '+esc(d)+'</div><div class="tv-sub" style="margin-bottom:8px">Bấm tên để thêm hoặc bớt người. Người được chọn thấy khu vực này trong Kiểm tra khu vực và phải chụp ảnh khi xong.</div>'+
+       TV_PARTY_ZONES.filter(function(z){return zones.indexOf(z)>=0}).map(function(z){return tvPickHtml(uid,d,z)}).join('')+'</div>':'')+
+     (isTvUnit?tvSwapHtml(uid,d):'')+
+     (isTvUnit?tvLvHtml(uid,d,zones):'')+
+     '<div class="card"><div class="tv-sec">A. Phân công khu vực phụ trách (theo thông báo 31/TB-INF)</div>'+
+     '<table class="tv-tbl"><thead><tr><th>Nhân sự</th><th>Khu vực phụ trách</th></tr></thead><tbody>'+
+     TV_ASSIGN.map(function(r){
+       var k=TV_STAFF_KEYS[TV_STAFF_NAME.indexOf(r[0])];
+       var zs=k?TV_ZONE_MAP.filter(function(x){return tvKeys(x).indexOf(k)>=0}).map(function(x){return x[0]}):[];
+       return '<tr><td><b>'+esc(r[0])+'</b>'+(zs.length?'<div class="tv-sub">'+zs.length+' khu vực</div>':'')+'</td><td>'+esc(r[1])+
+         (zs.length?'<div class="tv-zl">'+zs.map(function(z){return '<span>'+esc(z)+'</span>'}).join('')+'</div>':'')+'</td></tr>';
+     }).join('')+
+     '</tbody></table></div>'+
+     '<div class="card"><div class="tv-sec">B. Khu vực hôm nay — '+esc(d)+(party?' · <span class="tv-dish">NGÀY CÓ TIỆC</span>':'')+'</div>'+
+     (zones.length?'<div class="tv-scroll"><table class="tv-tbl"><thead><tr><th>Khu vực</th><th>Người phụ trách</th><th>Trạng thái</th><th>Ảnh</th></tr></thead><tbody>'+zoneRows+'</tbody></table></div>'
+       :'<div class="tv-sub">Chưa có khu vực.</div>')+
+     '<div class="tv-sub" style="margin-top:8px">Phân công từng khu vực theo ngày: mở Kiểm tra khu vực → Phân công dọn khu vực. Duyệt theo cấp như buồng phòng.</div></div>'+
+     '<div class="card"><div class="tv-sec">C. Lịch khung giờ 07:00–11:30 và 13:00–17:00</div>'+
+     '<div class="tv-scroll"><table class="tv-tbl tv-sched"><thead><tr><th>Giờ</th>'+
+     TV_STAFF_NAME.map(function(n){return '<th>'+esc(n)+'</th>'}).join('')+
+     '</tr></thead><tbody>'+schedRows+'</tbody></table></div>'+
+     '<div class="tv-sub" style="margin-top:8px">Khung 08:30 và 14:30 là dự kiến khi có tiệc; rửa bát làm đến khi xong rồi quay lại công việc thường xuyên.</div></div>'+
+     '<div class="tv-two"><div class="card"><div class="tv-sec">D. Khi có tiệc</div><ol class="tv-list">'+TV_RULES.map(function(r){return '<li>'+esc(r)+'</li>'}).join('')+'</ol></div>'+
+     '<div class="card"><div class="tv-sec">E. Yêu cầu thực hiện</div><ul class="tv-list">'+TV_REQ.map(function(r){return '<li>'+esc(r)+'</li>'}).join('')+'</ul></div></div>'+
+     '</div>';
+    host.innerHTML=html;
+  };
+
+  /* ---- kiểu (chỉ thêm) ---- */
+  try{
+    var st=document.createElement('style');st.id='tv-style';
+    st.textContent=
+     '.tv-wrap{display:flex;flex-direction:column;gap:14px}'+
+     '.tv-head{display:flex;justify-content:space-between;gap:14px;align-items:center;flex-wrap:wrap}'+
+     '.tv-title{font-size:18px;font-weight:800}'+
+     '.tv-ctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap}'+
+     '.tv-party{display:flex;gap:6px;align-items:center;font-weight:600;padding:6px 10px;border:1px solid var(--line,#e5e7eb);border-radius:8px}'+
+     '.tv-sec{font-weight:800;color:var(--pri-d,#1e3a8a);margin-bottom:10px;font-size:15px}'+
+     '.tv-sub{font-size:11.5px;color:var(--muted);font-weight:400}'+
+     '.tv-tbl{width:100%;border-collapse:collapse;font-size:13px}'+
+     '.tv-tbl th,.tv-tbl td{border:1px solid var(--line,#e5e7eb);padding:7px 8px;vertical-align:top;text-align:left}'+
+     '.tv-tbl th{background:var(--pri-ll,#eff6ff);font-weight:700}'+
+     '.tv-time{white-space:nowrap;font-weight:700;color:var(--pri-d,#1e3a8a)}'+
+     '.tv-brk td{background:#f3f4f6;text-align:center;font-weight:700;color:var(--muted)}'+
+     '.tv-scroll{overflow-x:auto}'+
+     '.tv-dish{color:#b45309}.tv-dish2{color:#0f766e}.tv-dishcell{background:#fff7ed}'+
+     '.tv-two{display:grid;grid-template-columns:1fr 1fr;gap:14px}'+
+     '.tv-list{padding-left:20px;line-height:1.5;font-size:13.5px}'+
+     '@media (max-width:760px){.tv-two{grid-template-columns:1fr}}'+
+     /* thẻ khu vực khi đang ở đơn vị tạp vụ: chữ vừa phải, thẻ rộng, nhãn tầng màu */
+     'body.tv-mode #sub-checks .room-grid,body.tv-mode .td-rooms{grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}'+
+     'body.tv-mode #sub-checks .room,body.tv-mode .td-rm{text-align:left;padding:10px 12px 11px;font-size:15px;font-weight:600;line-height:1.35;min-height:0;border-radius:12px}'+
+     'body.tv-mode #pg-today .td-kpis{display:none}'+
+     'body.tv-mode .td-rm b{font-size:14px;font-weight:600;line-height:1.35;display:block;color:var(--txt,#0f172a)}'+
+     'body.tv-mode .room .rs,body.tv-mode .td-rm span.rs,body.tv-mode .td-rm > span:last-child{font-size:12px;font-weight:600;margin-top:6px;display:block}'+
+     'body.tv-mode .tv-fl{display:inline-block;font-size:10.5px;font-weight:800;letter-spacing:.02em;color:#fff;background:var(--fc);border-radius:6px;padding:2px 7px;margin:0 0 6px;line-height:1.5}'+
+     'body.tv-mode .tv-nm{display:block;width:100%;color:var(--txt,#0f172a);font-weight:650}'+
+     'body.tv-mode :is(#sub-checks .room,.td-rm,#asgModal button) :has(> .tv-fl){display:block!important;text-align:left}'+
+     'body.tv-mode .tv-fl{display:table!important}'+
+     'body.tv-mode section.cs.cs-mb{display:none!important}'+
+     '.tv-pkrow{padding:10px 0;border-top:1px solid var(--line,#e5e7eb)}.tv-pkrow:first-of-type{border-top:0}'+
+     '.tv-pkh{display:flex;gap:10px;align-items:baseline;margin-bottom:8px;font-size:14px}'+
+     '.tv-pkl{display:flex;flex-wrap:wrap;gap:8px;align-items:center}'+
+     '.tv-pk{min-height:36px;padding:0 14px;border-radius:999px;border:1px solid #cbd5e1;background:#fff;color:#334155;font:inherit;font-size:14px;font-weight:600;cursor:pointer}'+
+     '.tv-pk.on{background:#be123c;border-color:#be123c;color:#fff}.tv-pk small{font-weight:500;opacity:.8}'+
+     '.tv-pk:disabled{cursor:default;opacity:.75}.tv-pk:focus-visible{outline:2px solid #1d4ed8;outline-offset:2px}'+
+     '.tv-pkadd{height:36px;border-radius:999px}'+
+     '.tv-pkbox{border:1px solid #fecdd3;background:#fff1f2;border-radius:12px;padding:12px 14px;margin-bottom:14px}'+
+     '.tv-pkt{font-weight:800;color:#9f1239;font-size:14px;margin-bottom:4px}'+
+     '.tv-pkbox-n{border-color:#bfdbfe;background:#eff6ff}.tv-pkbox-n .tv-pkt{color:#1e3a8a}.tv-pkbox-n .tv-pk.on{background:#1d4ed8;border-color:#1d4ed8}'+
+     '.tv-swap{display:flex;flex-wrap:wrap;gap:8px;align-items:center}'+
+     '.tv-lvf{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px;padding:10px;background:#f8fafc;border:1px solid var(--line,#e5e7eb);border-radius:10px}'+
+     '.tv-in{height:34px;padding:0 10px;border:1px solid var(--line,#d1d5db);border-radius:8px;font:inherit;font-size:13.5px;background:#fff}'+
+     '.tv-grow{flex:1 1 320px;min-width:220px}.tv-note{width:170px;height:30px}.tv-lvl{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--muted)}'+
+     '.tv-lv{border:1px solid var(--line,#e5e7eb);border-left:4px solid #cbd5e1;border-radius:10px;padding:10px 12px;margin-top:8px;background:#fff}'+
+     '.tv-lv.mine{border-left-color:#2563eb;background:#f5f9ff}.tv-lv.closed{opacity:.7}'+
+     '.tv-lvh{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:14px}'+
+     '.tv-lvs{font-size:11px;font-weight:800;color:#fff;background:var(--sc);border-radius:6px;padding:2px 8px}'+
+     '.tv-gap{font-size:11px;font-weight:800;color:#be123c;border:1px solid #fda4af;background:#fff1f2;border-radius:6px;padding:1px 7px}'+
+     '.tv-lva{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px}'+
+     'body.tv-mode .tv-own{display:block;font-size:12px;font-weight:600;color:#475569;margin-top:3px}'+
+     '.tv-zl{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}.tv-zl span{font-size:12px;background:#f1f5f9;border:1px solid #e2e8f0;border-radius:6px;padding:2px 7px}'+
+     'body.tv-mode #asgModal .asg-rooms{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}'+
+     'body.tv-mode #asgModal .asg-r{align-items:stretch;text-align:left;padding:8px 10px;font-size:13px;line-height:1.3}'+
+     'body.tv-mode #asgModal .tv-fl{font-size:9.5px;margin-bottom:4px}'+
+     'body.tv-mode #asgModal .room,body.tv-mode #asgModal button.tvz{text-align:left}'+
+     '@media (max-width:560px){body.tv-mode #sub-checks .room-grid,body.tv-mode .td-rooms{grid-template-columns:repeat(2,minmax(0,1fr))}body.tv-mode #sub-checks .room{font-size:14px}}';
+    document.head.appendChild(st);
+  }catch(e){console.warn('tv style',e)}
+
+  /* ---- vùng hiển thị ---- */
+  try{
+    if(!document.getElementById('sub-tv')){
+      var anchor=document.getElementById('sub-mt')||document.getElementById('sub-plan');
+      var box=document.createElement('div');box.className='sub';box.id='sub-tv';
+      anchor.parentNode.insertBefore(box,anchor.nextSibling);
+    }
+  }catch(e){console.warn('tv host',e)}
+
+  try{if(typeof SIDE_IC==='object'&&!SIDE_IC.tv)SIDE_IC.tv='ti-spray'}catch(e){}
+  /* tiêu đề trang: bước đặt tiêu đề của mã cũ chạy sau bảng renderer nên không tới được mục "tv"; đặt lại tại đây */
+  function tvTitle(){
+    var hd=document.querySelector('#pg-unit .ws-head');if(!hd)return;
+    var u=S.units.find(function(x){return x.id===curUnitId()});
+    try{setPageTitle(hd,(typeof SIDE_IC==='object'&&SIDE_IC.tv)||'ti-point','Tạp vụ',u?esc(u.name):'')}catch(e){}
+    try{renderEvgTabs(hd,'tv')}catch(e){}
+    try{var sel=document.getElementById('wsUnitSel');if(sel&&sel.parentElement)sel.parentElement.style.display='none'}catch(e){}
+    try{if(S._curTab==='unit')renderSide()}catch(e){}
+  }
+
+  /* ---- đổi chữ "phòng" → "khu vực" CHỈ khi đang chọn đơn vị tạp vụ ----
+     Không sửa mã cũ: đổi phần chữ hiển thị trong trang Đơn vị, menu và hộp thoại.
+     Đơn vị tạp vụ = checklist.tv, hoặc danh sách khu vực trùng bộ mặc định. */
+  function tvIsZoneUnit(uid){
+    var u=uid&&S.units.find(function(x){return x.id===uid});
+    var c=u&&u.checklist;if(!c||!c.enabled)return false;
+    if(c.tv)return true;
+    var r=c.rooms||[];return r.length>0&&r.every(function(z){return TV_ZONES.indexOf(z)>=0||TV_ZONES_OLD.indexOf(z)>=0});
+  }
+  window.tvIsZoneUnit=tvIsZoneUnit;
+  var TV_WORDS=[
+    [/Chưa gán loại phòng.*$/,''],
+    [/Phân công dọn phòng/g,'Phân công dọn khu vực'],
+    [/Phân công buồng phòng/g,'Phân công tạp vụ'],
+    [/Chưa phân công phòng/g,'Chưa phân công khu vực'],
+    [/Kiểm tra lại phòng/g,'Kiểm tra lại khu vực'],
+    [/Kiểm tra phòng/g,'Kiểm tra khu vực'],
+    [/kiểm tra phòng/g,'kiểm tra khu vực'],
+    [/Sơ đồ phòng/g,'Sơ đồ khu vực'],
+    [/Danh sách phòng/g,'Danh sách khu vực'],
+    [/([Dd])ọn phòng/g,'$1ọn khu vực'],
+    [/phòng bẩn cần dọn/g,'khu vực bẩn cần dọn'],
+    [/Phòng cần dọn/g,'Khu vực cần dọn'],
+    [/phòng cần dọn/g,'khu vực cần dọn'],
+    [/phòng chờ (duyệt|kiểm)/g,'khu vực chờ $1'],
+    [/phòng chưa sạch/g,'khu vực chưa sạch'],
+    [/(dọn|kiểm) 1 phòng/g,'$1 1 khu vực'],
+    [/Bấm số phòng/g,'Bấm khu vực'],
+    [/Bấm phòng/g,'Bấm khu vực'],
+    [/Chạm vào phòng/g,'Chạm vào khu vực'],
+    [/phòng được (giao|phân công)/g,'khu vực được $1'],
+    [/(lại|duyệt) phòng này/g,'$1 khu vực này'],
+    [/phòng đã duyệt/g,'khu vực đã duyệt'],
+    [/phòng mình dọn/g,'khu vực mình dọn'],
+    [/Phân phòng/g,'Phân khu vực'],
+    [/Giao mọi phòng/g,'Giao mọi khu vực'],
+    [/Phòng giao cho/g,'Khu vực giao cho'],
+    [/Tình trạng phòng/g,'Tình trạng khu vực'],
+    [/không bán/g,'không sử dụng'],
+    [/Không bán/g,'Không sử dụng'],
+    [/Sẵn sàng bán/g,'Sẵn sàng'],
+    [/Có khách/g,'Đang sử dụng'],
+    [/có khách ở lại/g,'đang sử dụng'],
+    [/Phiếu kiểm tra phòng/g,'Phiếu kiểm tra khu vực'],
+    [/Minibar trong phòng/g,'Vật tư tại khu vực'],
+    [/½ phòng/g,'½ khu vực'],
+    [/Chia đều phòng/g,'Chia đều khu vực'],
+    [/Không có phòng/g,'Không có khu vực'],
+    [/giao phòng/g,'giao khu vực'],
+    [/(\d+) phòng(?![a-zà-ỹ])/g,'$1 khu vực']
+  ];
+  function tvFix(v,zones){
+    var s=v;
+    for(var i=0;i<TV_WORDS.length;i++)s=s.replace(TV_WORDS[i][0],TV_WORDS[i][1]);
+    for(var j=0;j<zones.length;j++){
+      var z=zones[j];
+      if(s.indexOf('P.'+z)>=0)s=s.split('P.'+z).join(z);
+      if(s.indexOf('Phòng '+z)>=0)s=s.split('Phòng '+z).join(z);
+    }
+    /* lưới cuối: chữ "phòng" đứng riêng còn sót, trừ khi câu chứa tên khu vực hoặc "buồng phòng" */
+    var low=s.toLowerCase();
+    var keep=low.indexOf('buồng phòng')>=0||zones.some(function(z){var k=z.indexOf(' · ');return s.indexOf(z)>=0||(k>0&&s.indexOf(z.slice(k+3))>=0)});
+    if(!keep){
+      var NOT='(?<![A-Za-zÀ-ỹ])(?<!Văn |văn |VĂN |buồng |Buồng |BUỒNG |dự |Dự |đặt |Đặt |trả |Trả |nhận |Nhận |xà |Xà |XÀ )';
+      s=s.replace(new RegExp(NOT+'phòng(?![A-Za-zÀ-ỹ])','g'),'khu vực').replace(new RegExp(NOT+'Phòng(?![A-Za-zÀ-ỹ])','g'),'Khu vực').replace(new RegExp(NOT+'PHÒNG(?![A-Za-zÀ-ỹ])','g'),'KHU VỰC');
+    }
+    return s;
+  }
+  function tvRoots(){
+    var r=[document.getElementById('pg-unit'),document.getElementById('pg-today'),document.getElementById('sideNav'),document.getElementById('bottomNav')];
+    document.querySelectorAll('.modal-overlay,.modal,[id$="Modal"]').forEach(function(m){r.push(m)});
+    return r.filter(Boolean);
+  }
+  /* Khu vực hỗ trợ tiệc: việc là hỗ trợ, không phải dọn — đổi chữ "dọn" trong phiếu của riêng khu vực này */
+  var TV_SUPPORT_ZONE='Tiệc · Khu vực hỗ trợ tiệc';
+  function tvSupportWords(){
+    var mt=document.getElementById('chkModalT'),md=document.getElementById('chkModal');
+    if(!mt||!md||mt.textContent.indexOf('hỗ trợ tiệc')<0)return;
+    var L='A-Za-zÀ-ỹ',w=document.createTreeWalker(md,NodeFilter.SHOW_TEXT,null),n,list=[];
+    while((n=w.nextNode()))if(/[dD]ọn/.test(n.nodeValue))list.push(n);
+    list.forEach(function(n){
+      var v=n.nodeValue,o=v;
+      v=v.replace(/Bẩn\s*[–-]\s*cần dọn/g,'Cần hỗ trợ');
+      v=v.replace(new RegExp('(^|[^'+L+'])dọn(?!['+L+'])','g'),'$1hỗ trợ');
+      v=v.replace(new RegExp('(^|[^'+L+'])Dọn(?!['+L+'])','g'),'$1Hỗ trợ');
+      if(v!==o)n.nodeValue=v;
+    });
+  }
+  function tvRelabel(){
+    if(!S.user)return;
+    var uid;try{uid=curUnitId()}catch(e){return}
+    var on=tvIsZoneUnit(uid);
+    if(document.body.classList.contains('tv-mode')!==on)document.body.classList.toggle('tv-mode',on);
+    if(!on)return;
+    tvChips();
+    tvSupportWords();
+    try{tvPickInModal()}catch(e){}
+    var dt=document.querySelector('#dfModal textarea');if(dt&&/remote/.test(dt.placeholder||''))dt.placeholder='VD: Kính sảnh bị nứt góc trái, đèn hành lang tầng 2 chập chờn';
+    var nt=document.getElementById('chkNote');if(nt&&nt.placeholder!=='VD: đã thay túi rác, lau lại kính cửa')nt.placeholder='VD: đã thay túi rác, lau lại kính cửa';
+    var u=S.units.find(function(x){return x.id===uid}),zones=(u.checklist.rooms||[]);
+    tvRoots().forEach(function(root){
+      var w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,null),n;
+      while((n=w.nextNode())){
+        var p=n.parentNode&&n.parentNode.nodeName;
+        if(p==='SCRIPT'||p==='STYLE'||p==='TEXTAREA')continue;
+        var v=n.nodeValue;
+        if(!v||!/hòng|P\.|khách|bán/.test(v))continue;
+        var nv=tvFix(v,zones);if(nv!==v)n.nodeValue=nv;
+      }
+      root.querySelectorAll('[title],[placeholder],[aria-label]').forEach(function(el){
+        ['title','placeholder','aria-label'].forEach(function(a){
+          var v=el.getAttribute(a);if(v&&/hòng|khách|bán/.test(v)){var nv=tvFix(v,zones);if(nv!==v)el.setAttribute(a,nv)}
+        });
+      });
+    });
+  }
+  window.tvRelabel=tvRelabel;
+  /* tách "T1 · Sảnh…" thành nhãn tầng + tên khu vực trên thẻ (chỉ thay cách hiển thị, không đổi dữ liệu) */
+  var TV_FL_COLOR={'Hầm':'#475569','T1':'#b91c1c','T2':'#c2410c','T3':'#a16207','T4':'#0f766e','T6':'#1d4ed8','CT':'#6d28d9','Tiệc':'#be123c'};
+  function tvChips(){
+    document.querySelectorAll('#sub-checks .room, .td-rooms .td-rm, #asgModal .asg-r, #asgModal button').forEach(function(card){
+      if(card.getAttribute('data-tvc'))return;
+      var w=document.createTreeWalker(card,NodeFilter.SHOW_TEXT,null),n,hit=null;
+      while((n=w.nextNode())){var m=/^\s*(Hầm|T\d|Tiệc) · (.+)$/.exec(n.nodeValue)||/^\s*(Cầu thang bộ \d→\d)\s*$/.exec(n.nodeValue);if(m){hit=[n,m];break}}
+      card.setAttribute('data-tvc','1');
+      if(!hit)return;
+      var fl=hit[1][2]?hit[1][1]:'CT',name=hit[1][2]||hit[1][1];
+      var lab=fl==='Hầm'?'HẦM':fl==='CT'?'CẦU THANG':fl==='Tiệc'?'NGÀY TIỆC':'TẦNG '+fl.slice(1);
+      var chip=document.createElement('span');chip.className='tv-fl';chip.textContent=lab;chip.style.setProperty('--fc',TV_FL_COLOR[fl]||'#334155');
+      var nm=document.createElement('span');nm.className='tv-nm';nm.textContent=name;
+      var par=hit[0].parentNode;par.insertBefore(chip,hit[0]);par.insertBefore(nm,hit[0]);
+      var own=tvOwnerNow(hit[1][0].trim());
+      if(own&&!card.closest('#asgModal')){var ow=document.createElement('span');ow.className='tv-own';ow.textContent='Phụ trách: '+own;par.insertBefore(ow,hit[0])}
+      par.removeChild(hit[0]);
+    });
+  }
+  try{
+    var tvPending=false;
+    var tvMo=new MutationObserver(function(){
+      if(tvPending)return;tvPending=true;
+      setTimeout(function(){
+        tvPending=false;
+        try{tvRelabel()}catch(e){console.warn('tv relabel',e)}
+        tvMo.takeRecords();
+      },30);
+    });
+    tvMo.observe(document.body,{childList:true,subtree:true,characterData:true});
+  }catch(e){console.warn('tv observer',e)}
+
+  /* sau khi lưu phân công: làm mới bảng Tạp vụ nếu đang mở */
+  try{
+    /* Báo lỗi thiết bị ở khu vực tạp vụ: danh sách hạng mục của khu vực công cộng thay cho đồ trong phòng khách sạn.
+       Quản lý đã tự cài danh sách riêng (Checklist hoặc Cơ điện → Cài đặt) thì giữ danh sách đó. */
+    var TV_EQUIP=['Sàn / gạch lát','Tường / sơn tường','Trần / tấm trần','Kính / cửa kính','Cửa / bản lề / tay nắm','Đèn khu vực','Ổ cắm / công tắc','Quạt','Điều hoà','Camera','Đồ trang trí / tranh / cây cảnh','Bàn ghế','Lan can / tay vịn','Biển báo / biển chỉ dẫn','Thiết bị vệ sinh (bồn cầu, lavabo, vòi)','Máy sấy tay / hộp giấy / bình xà phòng','Thùng rác','Thoát nước / ống nước','Thang máy (cửa, nút bấm)','Bình chữa cháy / thiết bị PCCC'];
+    window.TV_EQUIP=TV_EQUIP;
+    var tvDfEquip0=window.dfEquip;
+    if(typeof tvDfEquip0==='function')window.dfEquip=function(t){
+      var r=tvDfEquip0.apply(this,arguments);
+      try{
+        var id=dfUid(t),u=S.units.find(function(x){return x.id===id});
+        if(!u||!u.tvUnit)return r;
+        if(u.checklist&&u.checklist.equip&&u.checklist.equip.length)return r;
+        var same=function(a,b){return Array.isArray(b)&&a.length===b.length&&a.every(function(v,i){return v===b[i]})};
+        var tpl=[typeof EQUIP_TEMPLATE!=='undefined'?EQUIP_TEMPLATE:null,typeof EQUIP_TEMPLATE_GEN!=='undefined'?EQUIP_TEMPLATE_GEN:null];
+        try{Object.keys(EQUIP_BIZ||{}).forEach(function(k){tpl.push(EQUIP_BIZ[k])})}catch(e){}
+        if(!r.length||tpl.some(function(x){return x&&same(r,x)}))return TV_EQUIP;
+      }catch(e){}
+      return r;
+    };
+    var tvSaveAsg0=window.saveAsg;
+    if(typeof tvSaveAsg0==='function')window.saveAsg=function(){
+      /* giữ việc lãnh đạo giao (trường lv) khi lưu lại phân công: hàm gốc dựng lại bản ghi từ đầu */
+      var ed=S._asgEd,keep=null,uid0,date0;
+      try{if(ed){uid0=ed.uid;date0=ed.date;var r0=hkAsgRec(uid0,date0);keep=r0&&r0.lv?JSON.parse(JSON.stringify(r0.lv)):null}}catch(e){}
+      var r=tvSaveAsg0.apply(this,arguments);
+      try{if(keep){var r1=hkAsgRec(uid0,date0);if(!r1){r1={id:'hka_'+uid0+'_'+date0,unitId:uid0,date:date0,a:{},n:{},t:{},by:S.user.name,at:nowISO()};S.hkasg.push(r1)}if(!r1.lv){r1.lv=keep;persist()}}}catch(e){console.warn('tv keep lv',e)}
+      try{if(document.getElementById('sub-tv'))renderTV()}catch(e){}return r};
+  }catch(e){}
+  /* ---- Lễ tân không áp dụng cho đơn vị tạp vụ ---- */
+  function tvIsTvUnitNow(){try{var id=curUnitId(),u=S.units.find(function(x){return x.id===id});return !!(u&&u.tvUnit)}catch(e){return false}}
+  try{
+    var _tvSubAllowed=window.subAllowed;
+    if(typeof _tvSubAllowed==='function'){
+      window.subAllowed=function(t,e){
+        if(t==='unit'&&e==='fo'&&tvIsTvUnitNow())return false;
+        return _tvSubAllowed.apply(this,arguments);
+      };
+    }
+  }catch(e){console.warn('tv fo',e)}
+  /* ---- mở mục Tạp vụ (goSub là điểm chuyển mục con; goSub gốc không có renderer "tv") ---- */
+  try{
+    var _tvGoSub=window.goSub;
+    window.goSub=function(t,e){
+      var r;
+      /* đơn vị tạp vụ không dùng Lễ tân (khu vực không có giá, giờ, khách): chuyển sang mục Tạp vụ */
+      if(t==='unit'&&e==='fo'&&tvIsTvUnitNow())e='tv';
+      try{r=_tvGoSub.call(this,t,e)}
+      catch(err){
+        if(!(t==='unit'&&e==='tv'&&S._sub&&S._sub.unit==='tv'))throw err;
+      }
+      try{if(t==='unit'&&S._sub&&S._sub.unit==='tv'){tvTitle();renderTV()}}catch(err2){console.warn('tv sub',err2)}
+      try{if(t==='unit'&&S._sub&&S._sub.unit==='checks'&&tvEnsureAsg(curUnitId(),S._chkDate||localToday()))renderChecks()}catch(err3){}
+      return r;
+    };
+  }catch(e){console.warn('tv goSub',e)}
+})();
+</script>
+<script id="patch-cd">
+/* ===================== 79 — Lịch cơ điện theo khung giờ (mục con "Lịch cơ điện" của Đơn vị) =====================
+   Theo "Lịch làm việc và bảo trì theo khung giờ – Bộ phận Kỹ thuật – Cơ điện" (12/2026).
+   Dùng lại luật "Kiểm tra phòng" của buồng phòng như tạp vụ:
+     - mỗi khung giờ là một "phòng" trong checklist của đơn vị "Kỹ thuật – Cơ điện" (checklist.rooms)
+     - phân công theo ngày (hkasg), tiêu chí + ảnh bắt buộc, duyệt theo cấp
+   Thêm: nội dung từng khung giờ ở đầu phiếu, chuyên đề đổi theo thứ, chỉ số điện nước, thẻ quá giờ,
+   người trực trưa, ngày có tiệc (thẻ Trực tiệc tối), thay người vắng, việc lãnh đạo giao.
+   Các dữ liệu thêm nằm trong bản ghi phân công của ngày nên đồng bộ Firebase như phân công.
+   Sự cố, báo lỗi vẫn dùng mục "Cơ điện" sẵn có (thời hạn xử lý, quá hạn). Không đổi logic cũ. */
+(function(){
+  var CD_UNIT_NAME='Kỹ thuật – Cơ điện';
+  try{
+    if(!PERMS.some(function(x){return x[0]==='cd_do'}))
+      PERMS.push(['cd_do','🔧 Xem và làm lịch cơ điện'],['cd_manage','🔧 Quản lý lịch cơ điện (thiết lập, ngày có tiệc, trực trưa)']);
+  }catch(e){console.warn('cd perms',e)}
+  try{
+    if(ROLES.admin&&ROLES.admin.perms&&!ROLES.admin.perms.includes('cd_do'))ROLES.admin.perms.push('cd_do','cd_manage');
+    if(ROLES.manager&&ROLES.manager.perms&&!ROLES.manager.perms.includes('cd_manage'))ROLES.manager.perms.push('cd_manage');
+    if(!ROLES.cd_staff)ROLES.cd_staff={label:'🔧 Nhân viên kỹ thuật',color:'#b45309',perms:['cd_do','check_do','mt_do']};
+    else ['cd_do','check_do','mt_do'].forEach(function(p){if(!ROLES.cd_staff.perms.includes(p))ROLES.cd_staff.perms.push(p)});
+  }catch(e){console.warn('cd roles',e)}
+  try{
+    if(!SUBS.unit.some(function(x){return x[0]==='cd'})){
+      var iMt=SUBS.unit.findIndex(function(x){return x[0]==='mt'});
+      SUBS.unit.splice(iMt<0?SUBS.unit.length:iMt+1,0,['cd','🔧','Lịch cơ điện',['cd_do','cd_manage']]);
+    }
+  }catch(e){console.warn('cd subs',e)}
+
+  /* ---- dữ liệu theo lịch khung giờ 12/2026 ---- */
+  var CD_STAFF_KEYS=['hai','dung'],CD_STAFF_NAME=['Phạm Văn Hải','Vũ Tiến Dũng'];
+  /* k: mã; s,e: giờ; n: tên việc; w: người phụ trách mặc định; c: nội dung (chuỗi chung, hoặc {hai:[],dung:[]}) */
+  var CD_SLOTS=[
+    {k:'S1',ca:'s',s:'07:00',e:'07:15',n:'Nhận ca, họp nhanh',w:['hai','dung'],c:[
+      'Nhận sổ trực đêm từ Bảo vệ: sự cố, khiếu nại phát sinh sau 17h00 hôm trước.',
+      'Xem yêu cầu trên nhóm Zalo kỹ thuật, Lễ tân và mục báo lỗi (Cơ điện) của phần mềm.',
+      'Tổ trưởng chia việc trong ngày, chốt người trực trưa.']},
+    {k:'S2',ca:'s',s:'07:15',e:'08:00',n:'Tuần tra kỹ thuật vòng 1',w:['hai','dung'],meter:'am',c:{
+      hai:['Phòng điện tổng, tủ điện tổng, tụ bù.','Chốt chỉ số công tơ điện, đồng hồ nước (nhập ở dưới).','Máy phát: dầu, nước làm mát, ắc quy.','Bơm nước sinh hoạt, bể nước mái.','Tủ trung tâm báo cháy; bơm PCCC ở chế độ tự động.'],
+      dung:['Thang máy: chạy thử, cửa, nút bấm, đèn cabin.','Chiếu sáng sảnh, hành lang, hầm.','Quạt hút hầm, rãnh thoát nước hầm.','Cửa kính, cửa cuốn.','WC công cộng: vòi, xả, rò rỉ.']}},
+    {k:'S3',ca:'s',s:'08:00',e:'08:30',n:'Hỗ trợ mở cửa khu kinh doanh',w:['hai','dung'],c:[
+      'Có mặt khi T1–T2 (café, ngân hàng, nhà sách) mở cửa: điện, điều hòa, cửa tự động, wifi.',
+      'Nhận danh sách phòng khách sạn T7–T8 báo hỏng từ Lễ tân, Buồng phòng; xếp thứ tự xử lý.']},
+    {k:'S4',ca:'s',s:'08:30',e:'10:00',n:'Sửa chữa, phục vụ khách hàng',w:['hai','dung'],mt:1,c:[
+      'Xử lý yêu cầu theo thứ tự: khách đang lưu trú → khách thuê → khu có tiệc, sự kiện trong ngày → việc nội bộ.',
+      'Mỗi lỗi nhận, sửa và báo xong ở mục Cơ điện (có thời hạn xử lý, quá hạn tự báo).',
+      'Mỗi việc xong: chụp ảnh trước – sau, báo người yêu cầu.']},
+    {k:'S5',ca:'s',s:'10:00',e:'11:00',n:'Bảo trì chuyên đề buổi sáng',w:['hai','dung'],wk:'s',c:[
+      'Ngày có tiệc trưa: chuyển việc này sang buổi chiều, ưu tiên chuẩn bị hội trường T4 (điện sân khấu, LED, âm thanh, điều hòa chạy trước 60 phút).']},
+    {k:'S6',ca:'s',s:'11:00',e:'11:30',n:'Kiểm tra bếp, nhà hàng; ghi sổ',w:['hai','dung'],c:[
+      'Nhà hàng T3, bếp: điện bếp, hút khói, cấp – thoát nước, gas (phối hợp Bếp trưởng).',
+      'Ghi nhật ký ca sáng, báo việc còn tồn cho Tổ trưởng.']},
+    {k:'C1',ca:'c',s:'13:00',e:'13:15',n:'Nhận việc buổi chiều',w:['hai','dung'],c:[
+      'Nhận các việc phát sinh giờ trưa từ người trực.',
+      'Xem lịch tiệc, sự kiện, hội nghị buổi tối và số phòng khách sạn nhận khách trong chiều.']},
+    {k:'C2',ca:'c',s:'13:15',e:'14:00',n:'Kiểm tra phòng khách sạn T7–T8',w:['dung'],c:[
+      'Phối hợp Buồng phòng kiểm tra phòng vừa trả và phòng đang báo hỏng: điều hòa, bình nóng lạnh, TV, wifi, khóa thẻ, đèn, ổ cắm, vòi, xả bồn cầu.',
+      'Phòng không xử lý kịp trước giờ nhận khách: báo ngay Lễ tân để đổi phòng.',
+      'Hải hỗ trợ phần điện, IT khi cần.']},
+    {k:'C3',ca:'c',s:'14:00',e:'15:30',n:'Sửa chữa, bảo trì chuyên đề buổi chiều',w:['hai','dung'],wk:'c',c:[
+      'Tiếp tục việc tồn buổi sáng.',
+      'Đi cùng nhà thầu thang máy, PCCC, điều hòa khi có lịch bảo trì của hãng; ký biên bản.']},
+    {k:'C4',ca:'c',s:'15:30',e:'16:30',n:'Chuẩn bị cho buổi tối',w:['hai','dung'],c:[
+      'Hội trường T4 (tiệc tối), phòng họp T6, Skybar T9: điện, âm thanh, ánh sáng, màn LED, điều hòa.',
+      'Chiếu sáng mặt tiền, biển hiệu, bãi xe: kiểm tra hẹn giờ bật tắt.']},
+    {k:'C5',ca:'c',s:'16:30',e:'16:50',n:'Tuần tra kỹ thuật vòng 2',w:['hai','dung'],meter:'pm',c:[
+      'Chốt chỉ số điện, nước buổi chiều (nhập ở dưới); xem bất thường so với buổi sáng.',
+      'Tắt điện, điều hòa ở chỗ không sử dụng; khóa phòng kỹ thuật, tủ điện.']},
+    {k:'C6',ca:'c',s:'16:50',e:'17:00',n:'Báo cáo, bàn giao ca tối',w:['hai','dung'],c:[
+      'Hoàn thành nhật ký ngày, cập nhật việc tồn.',
+      'Bàn giao cho Bảo vệ ca tối: thiết bị đang theo dõi, số điện thoại kỹ thuật trực đêm.']},
+    {k:'P1',ca:'p',s:'17:00',e:'22:00',n:'Trực tiệc tối',w:[],party:1,c:[
+      'Trực kỹ thuật đến khi tan tiệc: điện, âm thanh, ánh sáng, màn LED, điều hòa hội trường.',
+      'Sự cố trong giờ tiệc là mức ưu tiên 2: có mặt trong 15 phút.',
+      'Người trực được bố trí nghỉ bù.']}
+  ];
+  function cdRoom(s){return s.s+'–'+s.e+' · '+s.n}
+  var CD_ROOMS=CD_SLOTS.map(cdRoom);
+  var CD_PARTY=CD_SLOTS.filter(function(s){return s.party}).map(cdRoom);
+  function cdSlotOf(z){var i=CD_ROOMS.indexOf(z);return i<0?null:CD_SLOTS[i]}
+  /* chuyên đề theo thứ (0 = Chủ nhật) */
+  var CD_WEEK={
+    1:{hai:{s:'Tủ điện các tầng: siết đầu cốt, kiểm tra aptomat, đo nhiệt mối nối.',c:'Đèn chiếu sáng hành lang, cầu thang, hầm; thay bóng hỏng.'},
+       dung:{s:'Cửa, khóa, bản lề, tay nắm văn phòng T6 và khu thuê T1–T2.',c:'Trần, tường sảnh T1–T2: vết nứt, bong sơn, ố nước.'}},
+    2:{hai:{s:'Bơm nước, van, bể chứa, bể mái; kiểm tra rò rỉ đường ống trục.',c:'Bình nóng lạnh, máy bơm tăng áp khách sạn T7–T8.'},
+       dung:{s:'WC công cộng các tầng: thiết bị vệ sinh, thoát sàn, máy sấy tay.',c:'Chống thấm: trần WC, bếp T3, sàn sân ngoài trời T4.'}},
+    3:{hai:{s:'Vệ sinh lưới lọc điều hòa theo vòng (mỗi tuần một nhóm tầng, hết vòng trong tháng).',c:'Quạt hút, quạt cấp gió, hút khói bếp.'},
+       dung:{s:'Kiểm tra phòng khách sạn T7–T8 theo checklist: TV, điều khiển, máy sấy tóc, đèn ngủ, rèm, nội thất (mỗi tuần một nửa số phòng).',c:'Tiếp tục kiểm tra phòng khách sạn T7–T8 theo checklist.'}},
+    4:{hai:{s:'Camera, đầu ghi (ổ cứng còn trống, thời gian lưu), thẻ từ, wifi, mạng.',c:'Tủ báo cháy, đèn EXIT, đèn sự cố; xem áp lực bình chữa cháy.'},
+       dung:{s:'Mái tôn, máng xối, ống thoát nước mưa; Skybar T9, sân ngoài trời T4.',c:'Biển báo, biển chỉ dẫn, lan can, tay vịn.'}},
+    5:{hai:{s:'Chạy thử máy phát không tải 15–20 phút; kiểm tra ắc quy, bộ chuyển nguồn ATS.',c:'Âm thanh, ánh sáng, màn LED hội trường T4 chuẩn bị tiệc cuối tuần.'},
+       dung:{s:'Bàn ghế, sân khấu, vách ngăn hội trường T4; phòng họp T6.',c:'Kiểm tra lại toàn bộ khu tiệc cuối tuần cùng Bộ phận Tiệc.'}},
+    6:{hai:{s:'Trực kỹ thuật cho tiệc, sự kiện; sửa chữa phát sinh.',c:'Trực kỹ thuật cho tiệc, sự kiện; sửa chữa phát sinh.'},
+       dung:{s:'Cây xanh, cảnh quan (phối hợp Tạp vụ).',c:'Sơn dặm, sửa chữa nhỏ.'}},
+    0:{hai:{s:'Nghỉ luân phiên; người trực ưu tiên phục vụ tiệc, khách sạn.',c:'Nghỉ luân phiên; người trực ưu tiên phục vụ tiệc, khách sạn.'},
+       dung:{s:'Nghỉ luân phiên; người trực ưu tiên phục vụ tiệc, khách sạn.',c:'Nghỉ luân phiên; người trực ưu tiên phục vụ tiệc, khách sạn.'}}
+  };
+  var CD_THU=['Chủ nhật','Thứ 2','Thứ 3','Thứ 4','Thứ 5','Thứ 6','Thứ 7'];
+  var CD_ITEMS=[
+    'Đã làm đủ nội dung của khung giờ (xem ở đầu phiếu)',
+    'Thiết bị, hệ thống kiểm tra hoạt động bình thường; bất thường đã báo lỗi ở mục Cơ điện',
+    'Chỗ làm việc gọn, sạch; tủ điện, phòng kỹ thuật đã khóa sau khi làm',
+    'Đã báo kết quả cho người yêu cầu hoặc Tổ trưởng'
+  ];
+  var CD_SHOTS=[{name:'Ảnh hiện trường, thiết bị đã kiểm tra',note:'Chụp thiết bị, tủ điện, đồng hồ hoặc việc vừa làm xong'}];
+  var CD_EQUIP=['Tủ điện tổng / tủ điện tầng','Aptomat / MCCB','Tụ bù','Máy phát điện / ATS','Đèn chiếu sáng','Ổ cắm / công tắc','Máy bơm nước','Bể nước / van / đường ống','Bình nóng lạnh','Điều hoà / quạt hút / thông gió','Thang máy','Tủ báo cháy / đầu báo','Bơm PCCC / cuộn vòi / bình chữa cháy','Đèn EXIT / đèn sự cố','Camera / đầu ghi','Thẻ từ / kiểm soát ra vào','Wifi / mạng','Âm thanh / ánh sáng / màn LED hội trường','Cửa / khóa / cửa cuốn','Mái / máng xối / chống thấm','Tường / trần / sơn'];
+  window.CD_EQUIP=CD_EQUIP;
+
+  /* ---- tiện ích ---- */
+  function cdUid(){try{return curUnitId()||''}catch(e){return ''}}
+  function cdDate(){return S._tvDate||localToday()}
+  function cdUnitRec(){return (S.units||[]).find(function(u){return u.cdUnit&&!u.isAdmin})||null}
+  function cdIsUnit(uid){var u=uid&&(S.units||[]).find(function(x){return x.id===uid});return !!(u&&u.cdUnit)}
+  function cdCanMgr(){return !!S.user&&(!!S.user.isAdmin||hasPerm('cd_manage'))}
+  function cdFold(s){return String(s||'').normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[đĐ]/g,'d').toLowerCase()}
+  function cdHM(){var d=new Date();return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)}
+  function cdDow(date){return new Date(date+'T12:00:00').getDay()}
+  function cdStaff(uid){
+    var st=[];try{st=hkStaff(uid).filter(function(s){return s.id!==uid})}catch(e){}
+    if(!st.length)st=(S.users||[]).filter(function(u){return u.active!==false&&u.role!=='admin'&&(u.unitIds||[]).indexOf(uid)>=0}).map(function(u){return {id:u.id,name:u.fullName||u.username}});
+    return st;
+  }
+  function cdWho(uid){
+    var st=cdStaff(uid),who={};
+    CD_STAFF_KEYS.forEach(function(k){
+      var m=st.filter(function(s){var w=cdFold(s.name).split(/\s+/);return w[w.length-1]===k});
+      if(m.length===1)who[k]={id:m[0].id,name:m[0].name};
+    });
+    return who;
+  }
+  function cdNewChecklist(old){
+    old=old||{};
+    return Object.assign({},old,{enabled:true,cd:true,minPhotos:1,stdClean:old.stdClean||30,stdInspect:old.stdInspect||10,
+      rooms:CD_ROOMS.slice(),
+      items:CD_ITEMS.map(function(n,i){return {id:'cdi'+(i+1),name:n}}),
+      shots:CD_SHOTS.map(function(s,i){return {id:'cds'+(i+1),name:s.name,note:s.note}})});
+  }
+  function cdDone(c){return !!c&&['submitted','inspecting','approved','closed'].indexOf(c.status)>=0}
+  function cdState(uid,date,z){
+    var s=cdSlotOf(z),c=null;try{c=chkFor(uid,z,date)}catch(e){}
+    var today=localToday(),st='wait';
+    if(cdDone(c))st=(c.status==='approved'||c.status==='closed')?'ok':'sub';
+    else if(c&&c.status==='redo')st='redo';
+    else if(c)st='doing';
+    if((st==='wait'||st==='doing'||st==='redo')&&s){
+      if(date<today)st='miss';
+      else if(date===today&&cdHM()>s.e)st='late';
+    }
+    var at=c&&(c.submittedAt||(lastRound(c)||{}).ce);
+    var lateDone=!!(at&&s&&String(at).slice(0,10)===date&&isoHM(at)>s.e);
+    return {st:st,c:c,at:at,lateDone:lateDone};
+  }
+  function isoHM(iso){try{var d=new Date(iso);return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)}catch(e){return ''}}
+  var CD_ST={wait:['Chưa đến giờ','#64748b'],doing:['Đang làm','#b45309'],redo:['Làm lại','#b45309'],sub:['Đã báo xong','#7c3aed'],ok:['Đã duyệt','#059669'],late:['Quá giờ','#dc2626'],miss:['Không làm','#991b1b']};
+
+  /* ---- bản ghi phân công của ngày (cùng cấu trúc tạp vụ, thêm cdInit, cdParty, cdNoon, cd) ---- */
+  function cdRec(uid,date,create){
+    var rec=hkAsgRec(uid,date);
+    if(!rec&&create){rec={id:'hka_'+uid+'_'+date,unitId:uid,date:date,a:{},n:{},t:{},by:S.user.name,at:nowISO()};S.hkasg=S.hkasg||[];S.hkasg.push(rec)}
+    return rec;
+  }
+  function cdEnsureAsg(uid,date){
+    try{
+      var unit=(S.units||[]).find(function(u){return u.id===uid});
+      if(!unit||!unit.cdUnit||!S.user||!canAssign())return false;
+      if(!date||date<localToday())return false;
+      var rec=hkAsgRec(uid,date);
+      if(rec&&rec.cdInit)return false;
+      var zones=(unit.checklist&&unit.checklist.rooms)||[];if(!zones.length)return false;
+      var who=cdWho(uid);if(!Object.keys(who).length)return false;
+      rec=cdRec(uid,date,true);rec.a=rec.a||{};rec.n=rec.n||{};rec.t=rec.t||{};
+      var at=nowISO();
+      CD_SLOTS.forEach(function(s){
+        var z=cdRoom(s);if(zones.indexOf(z)<0||s.party||(rec.a[z]&&asgIds(rec,z).length))return;
+        var ps=s.w.map(function(k){return who[k]}).filter(Boolean);if(!ps.length)return;
+        asgPut(rec.a,z,ps.map(function(p){rec.n[p.id]=p.name;return p.id}));rec.t[z]=at;
+      });
+      rec.cdInit=1;rec.at=at;if(!/tự động/.test(rec.by||''))rec.by=S.user.name+' (tự động theo lịch khung giờ)';
+      persist();return true;
+    }catch(e){console.warn('cd asg',e);return false}
+  }
+  window.cdEnsureAsg=cdEnsureAsg;
+
+  /* ---- thao tác ---- */
+  window.cdSetDate=function(v){if(v){S._tvDate=v;renderCD()}};
+  window.cdShift=function(n){var dt=new Date(cdDate()+'T12:00:00');dt.setDate(dt.getDate()+n);S._tvDate=isoLocalDate(dt.toISOString());renderCD()};
+  window.cdParty=function(on){
+    if(!cdCanMgr())return toast('🔒 Chỉ quản lý mới bật/tắt ngày có tiệc');
+    var uid=cdUid(),d=cdDate();cdEnsureAsg(uid,d);
+    var rec=cdRec(uid,d,true);rec.cdParty=on?1:0;rec.at=nowISO();persist();renderCD();
+    if(on)toast('Đã bật ngày có tiệc. Chọn người Trực tiệc tối ở dưới.');
+  };
+  window.cdNoon=function(id){
+    if(!cdCanMgr()&&!canAssign())return toast('🔒 Chỉ quản lý mới chọn người trực trưa');
+    var uid=cdUid(),d=cdDate(),rec=cdRec(uid,d,true),p=cdStaff(uid).concat((S.users||[]).map(function(u){return {id:u.id,name:u.fullName||u.username}})).find(function(x){return x.id===id});
+    rec.cdNoon=id||'';rec.cdNoonN=p?p.name:'';rec.at=nowISO();persist();renderCD();
+  };
+  window.cdMeter=function(uid,date,k,v){
+    if(!S.user)return;
+    var rec=cdRec(uid,date,true);rec.cd=rec.cd||{};
+    v=String(v||'').trim();if(v&&!/^[0-9.,]+$/.test(v))return toast('⚠️ Chỉ nhập số');
+    rec.cd[k]=v;rec.cd[k+'By']=S.user.name;rec.cd[k+'At']=nowISO();rec.at=nowISO();persist();
+    toast('Đã lưu chỉ số');
+  };
+  window.cdSetupZones=function(){
+    if(!cdCanMgr())return toast('🔒 Chỉ quản lý mới thiết lập');
+    var u=(S.units||[]).find(function(x){return x.id===cdUid()});
+    if(!u||!u.cdUnit)return toast('⚠️ Chỉ thiết lập ở đơn vị "'+CD_UNIT_NAME+'"');
+    delayedConfirm('Thiết lập lịch khung giờ','Thay danh sách việc, tiêu chí và ảnh bắt buộc của đơn vị này bằng '+CD_ROOMS.length+' khung giờ theo lịch 12/2026? Các phiếu đã lưu không bị xoá.',function(){
+      u.checklist=cdNewChecklist(u.checklist);persist();try{formSaved()}catch(e){}renderCD();toast('✅ Đã thiết lập '+CD_ROOMS.length+' khung giờ');
+    });
+  };
+  window.cdCreateUnit=function(){
+    if(!cdCanMgr())return toast('🔒 Chỉ quản lý mới tạo đơn vị');
+    if(cdUnitRec())return cdOpenUnit();
+    delayedConfirm('Tạo đơn vị cơ điện','Tạo đơn vị "'+CD_UNIT_NAME+'" với '+CD_ROOMS.length+' khung giờ theo lịch 12/2026? Đơn vị mới hiện trong danh sách chọn đơn vị.',function(){
+      var code='KYTHUAT',n=2;while(S.units.some(function(u){return u.code===code}))code='KYTHUAT'+(n++);
+      var u={id:'u_'+Date.now(),code:code,name:CD_UNIT_NAME,biz:'office',manager:'',phone:'',isAdmin:false,cdUnit:true,mtSla:4,checklist:cdNewChecklist()};
+      S.units.push(u);try{seedCriteria(u.id,u.biz,S.month)}catch(e){}
+      persist();try{renderUnits()}catch(e){}
+      toast('✅ Đã tạo đơn vị '+CD_UNIT_NAME);cdOpenUnit();
+    });
+  };
+  window.cdOpenUnit=function(){
+    var u=cdUnitRec();if(!u)return toast('⚠️ Chưa có đơn vị '+CD_UNIT_NAME);
+    try{S.curUnit=u.id;var sel=document.getElementById('sideUnitSel');if(sel)sel.value=u.id}catch(e){}
+    try{openUnit(u.id,'cd')}catch(e){try{goTab('unit','cd')}catch(e2){}}
+    try{renderSide()}catch(e){}
+  };
+  window.cdPickToggle=function(uid,date,zone,id){
+    if(!canAssign())return toast('🔒 Bạn không có quyền phân công');
+    cdEnsureAsg(uid,date);
+    var rec=cdRec(uid,date,true);rec.a=rec.a||{};rec.n=rec.n||{};rec.t=rec.t||{};
+    var ids=asgIds(rec,zone),i=ids.indexOf(id),now=nowISO();
+    if(i>=0)ids.splice(i,1);else{ids.push(id);var u=(S.users||[]).find(function(x){return x.id===id});rec.n[id]=u?(u.fullName||u.username):(rec.n[id]||id)}
+    asgPut(rec.a,zone,ids);rec.t[zone]=now;rec.at=now;rec.by=S.user.name;persist();
+    cdRefresh();
+  };
+  window.cdSwap=function(uid,date){
+    if(!canAssign())return toast('🔒 Bạn không có quyền phân công');
+    var f=(document.getElementById('cdSwFrom')||{}).value,t=(document.getElementById('cdSwTo')||{}).value;
+    if(!f||!t)return toast('⚠️ Chọn người vắng và người thay');
+    if(f===t)return toast('⚠️ Người thay phải khác người vắng');
+    cdEnsureAsg(uid,date);
+    var rec=hkAsgRec(uid,date);if(!rec)return toast('Chưa có phân công ngày này');
+    var u=(S.users||[]).find(function(x){return x.id===t}),now=nowISO(),k=0;rec.n=rec.n||{};rec.t=rec.t||{};
+    Object.keys(rec.a||{}).forEach(function(z){var ids=asgIds(rec,z),i=ids.indexOf(f);if(i<0)return;ids.splice(i,1);if(ids.indexOf(t)<0)ids.push(t);asgPut(rec.a,z,ids);rec.t[z]=now;k++});
+    if(rec.cdNoon===f){rec.cdNoon=t;rec.cdNoonN=u?(u.fullName||u.username):t}
+    if(!k)return toast('Người này không có khung giờ nào trong ngày');
+    rec.n[t]=u?(u.fullName||u.username):(rec.n[t]||t);rec.at=now;rec.by=S.user.name;
+    persist();renderCD();toast('✅ Đã chuyển '+k+' khung giờ của '+((rec.n||{})[f]||'người vắng')+' sang '+rec.n[t]);
+  };
+  window.cdGoMt=function(){try{closeM('chkModal')}catch(e){}try{goSub('unit','mt')}catch(e){}};
+  function cdRefresh(){
+    try{var h=document.getElementById('sub-cd');if(h&&h.offsetParent)renderCD()}catch(e){}
+    try{var c=document.getElementById('sub-checks');if(c&&c.offsetParent)renderChecks()}catch(e){}
+    try{var bx=document.getElementById('cdBox');if(bx){bx.remove();cdBoxInModal()}}catch(e){}
+  }
+
+  /* ---- HTML dùng chung ---- */
+  function cdNames(rec,z){var ids=rec?asgIds(rec,z):[];return ids.map(function(i){var u=(S.users||[]).find(function(x){return x.id===i});return u?(u.fullName||u.username):((rec.n||{})[i]||i)})}
+  function cdPickHtml(uid,date,zone){
+    var rec=hkAsgRec(uid,date),ids=rec?asgIds(rec,zone):[],can=canAssign(),za=esc(zone).replace(/'/g,'&#39;');
+    var team=cdStaff(uid),seen={};team.forEach(function(p){seen[p.id]=1});
+    ids.filter(function(i){return !seen[i]}).forEach(function(i){var u=(S.users||[]).find(function(x){return x.id===i});team.push({id:i,name:u?(u.fullName||u.username):((rec.n||{})[i]||i),out:1});seen[i]=1});
+    var others=(S.users||[]).filter(function(u){return u.active!==false&&u.role!=='admin'&&!seen[u.id]});
+    var chips=team.map(function(p){var on=ids.indexOf(p.id)>=0;
+      return '<button type="button" class="tv-pk'+(on?' on':'')+'" '+(can?'':'disabled ')+'aria-pressed="'+on+'" onclick="cdPickToggle(\''+esc(uid)+'\',\''+esc(date)+'\',\''+za+'\',\''+esc(p.id)+'\')">'+(on?'✓ ':'+ ')+esc(p.name)+(p.out?' <small>(ngoài tổ)</small>':'')+'</button>'}).join('');
+    var add=can&&others.length?'<select class="tv-in tv-pkadd" onchange="if(this.value)cdPickToggle(\''+esc(uid)+'\',\''+esc(date)+'\',\''+za+'\',this.value)"><option value="">+ Thêm người ngoài tổ…</option>'+others.map(function(p){return '<option value="'+esc(p.id)+'">'+esc(p.fullName||p.username)+'</option>'}).join('')+'</select>':'';
+    return '<div class="tv-pkl">'+(chips||'<span class="tv-sub">Chưa có tài khoản nhân viên kỹ thuật trong đơn vị.</span>')+add+'</div>';
+  }
+  function cdContentHtml(s,date,who){
+    var dow=cdDow(date),wk=CD_WEEK[dow],li=function(a){return '<ul class="cd-ul">'+a.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul>'};
+    var h='';
+    if(Array.isArray(s.c))h+=li(s.c);
+    else CD_STAFF_KEYS.forEach(function(k,i){if(s.c[k])h+='<div class="cd-who">'+esc(CD_STAFF_NAME[i])+'</div>'+li(s.c[k])});
+    if(s.wk&&wk){
+      h='<div class="cd-wk">Chuyên đề '+esc(CD_THU[dow])+' · buổi '+(s.wk==='s'?'sáng':'chiều')+'</div>'+
+        CD_STAFF_KEYS.map(function(k,i){return '<div class="cd-who">'+esc(CD_STAFF_NAME[i])+'</div>'+li([wk[k][s.wk]])}).join('')+h;
+    }
+    return h;
+  }
+  function cdMeterHtml(uid,date,which){
+    var rec=hkAsgRec(uid,date),m=(rec&&rec.cd)||{},a=function(k,l){
+      return '<label class="cd-ml">'+l+'<input class="tv-in cd-mi" inputmode="decimal" value="'+esc(m[k]||'')+'" placeholder="chỉ số" onchange="cdMeter(\''+esc(uid)+'\',\''+esc(date)+'\',\''+k+'\',this.value)">'+(m[k+'By']?'<small>'+esc(m[k+'By'])+' · '+isoHM(m[k+'At'])+'</small>':'')+'</label>'};
+    return '<div class="cd-meter">'+a('e'+which,'⚡ Công tơ điện')+a('w'+which,'💧 Đồng hồ nước')+'</div>';
+  }
+  /* đầu phiếu của khung giờ: nội dung việc, chuyên đề theo thứ, chỉ số, người phụ trách */
+  function cdBoxInModal(){
+    var md=document.getElementById('chkModal'),bd=document.getElementById('chkModalBd'),c=S._chk;
+    if(!md||!bd||!c||!c.room||!md.classList.contains('show'))return;
+    if(document.getElementById('cdBox'))return;
+    var un=(S.units||[]).find(function(u){return u.id===c.unitId});if(!un||!un.cdUnit)return;
+    var s=cdSlotOf(c.room);if(!s)return;
+    var date=c.date||S._chkDate||localToday(),st=cdState(c.unitId,date,c.room),b=CD_ST[st.st];
+    var box=document.createElement('div');box.id='cdBox';box.className='cd-box';
+    box.innerHTML='<div class="cd-bh"><span class="cd-time cd-'+s.ca+'">'+esc(s.s+' – '+s.e)+'</span><b>'+esc(s.n)+'</b><span class="tv-lvs" style="--sc:'+b[1]+'">'+b[0]+'</span></div>'+
+      cdContentHtml(s,date)+
+      (s.meter?cdMeterHtml(c.unitId,date,s.meter==='am'?'AM':'PM'):'')+
+      (s.mt?'<button type="button" class="btn btn-warn btn-sm" style="margin-top:6px" onclick="cdGoMt()">Mở mục Cơ điện: lỗi đang mở</button>':'')+
+      (canAssign()?'<div class="cd-pk"><div class="tv-sub" style="margin:8px 0 4px">Người phụ trách — bấm tên để thêm, bớt khi có người vắng</div>'+cdPickHtml(c.unitId,date,c.room)+'</div>':'');
+    bd.insertBefore(box,bd.firstChild);
+  }
+
+  /* ---- việc lãnh đạo giao: dùng chung tvLvAdd / tvLvSet (ghi vào bản ghi của ngày) ---- */
+  var LV_ST={nw:['Mới giao','#2563eb'],dg:['Đang làm','#b45309'],dn:['Báo xong','#7c3aed'],ok:['Đã xác nhận','#059669'],cx:['Đã huỷ','#64748b']};
+  function cdLvHtml(uid,d){
+    var lead=false;try{lead=cdCanMgr()||canAssign()||hasPerm('check_lv3')}catch(e){}
+    var rec=hkAsgRec(uid,d),list=rec&&rec.lv?Object.keys(rec.lv).map(function(k){return rec.lv[k]}).filter(Boolean).sort(function(a,b){return (a.at||'')<(b.at||'')?1:-1}):[];
+    var ppl=cdStaff(uid),hm=function(s){return s?isoHM(s):''};
+    var form=lead?('<div class="tv-lvf"><input id="tvLvTxt" class="tv-in tv-grow" placeholder="Nội dung việc, VD: Thay bóng đèn sảnh T1 trước 9h đón đoàn" maxlength="300">'+
+      '<select id="tvLvTo" class="tv-in"><option value="">— Giao cho —</option><option value="*">Cả tổ kỹ thuật</option>'+ppl.map(function(p){return '<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>'}).join('')+'</select>'+
+      '<select id="tvLvZone" class="tv-in"><option value="">Khung giờ (không bắt buộc)</option>'+CD_ROOMS.map(function(z){return '<option>'+esc(z)+'</option>'}).join('')+'</select>'+
+      '<label class="tv-lvl">Hạn <input id="tvLvDue" type="time" class="tv-in"></label>'+
+      '<select id="tvLvPri" class="tv-in"><option value="">Bình thường</option><option value="gap">Gấp</option></select>'+
+      '<button class="btn btn-pri btn-sm" onclick="tvLvAdd()">Giao việc</button></div>'):'';
+    var rows=list.map(function(t){
+      var s=LV_ST[t.st]||LV_ST.nw,mine=!!S.user&&(t.to||[]).indexOf(S.user.id)>=0,names=Object.keys(t.toN||{}).map(function(k){return t.toN[k]}).join(', '),act='';
+      if(mine||lead){
+        if(t.st==='nw')act+='<button class="btn btn-ghost btn-sm" onclick="tvLvSet(\''+t.id+'\',\'dg\')">Nhận việc</button>';
+        if(t.st==='nw'||t.st==='dg')act+='<input id="tvLvNote_'+t.id+'" class="tv-in tv-note" placeholder="Ghi chú khi xong"><button class="btn btn-pri btn-sm" onclick="tvLvSet(\''+t.id+'\',\'dn\')">Báo xong</button>';
+      }
+      if(lead){
+        if(t.st==='dn')act+='<button class="btn btn-pri btn-sm" onclick="tvLvSet(\''+t.id+'\',\'ok\')">Xác nhận đạt</button><button class="btn btn-ghost btn-sm" onclick="tvLvSet(\''+t.id+'\',\'dg\')">Yêu cầu làm lại</button>';
+        if(t.st!=='ok'&&t.st!=='cx')act+='<button class="btn btn-ghost btn-sm" onclick="tvLvSet(\''+t.id+'\',\'cx\')">Huỷ</button>';
+      }
+      var trail=[t.dgAt?'nhận '+hm(t.dgAt):'',t.dnAt?'xong '+hm(t.dnAt)+(t.dnBy?' ('+esc(t.dnBy)+')':''):'',t.okAt?'xác nhận '+hm(t.okAt)+' · '+esc(t.okBy||''):''].filter(Boolean).join(' → ');
+      return '<div class="tv-lv'+(mine&&t.st!=='ok'&&t.st!=='cx'?' mine':'')+(t.st==='ok'||t.st==='cx'?' closed':'')+'"><div class="tv-lvh"><span class="tv-lvs" style="--sc:'+s[1]+'">'+s[0]+'</span>'+(t.pri==='gap'?'<span class="tv-gap">GẤP</span>':'')+'<b>'+esc(t.txt)+'</b></div>'+
+        '<div class="tv-sub">Giao cho <b>'+esc(names)+'</b>'+(t.zone?' · '+esc(t.zone):'')+(t.due?' · hạn '+esc(t.due):'')+' · '+esc(t.by||'')+' giao lúc '+hm(t.at)+(trail?' · '+trail:'')+(t.note?' · Ghi chú: '+esc(t.note):'')+'</div>'+
+        (act?'<div class="tv-lva">'+act+'</div>':'')+'</div>';
+    }).join('');
+    var open=list.filter(function(t){return t.st!=='ok'&&t.st!=='cx'}).length;
+    return '<div class="card"><div class="tv-sec">Việc Lãnh đạo giao trực tiếp'+(open?' · <span class="tv-dish">'+open+' việc đang mở</span>':'')+'</div>'+form+(rows||'<div class="tv-sub">Chưa có việc giao thêm trong ngày.</div>')+'</div>';
+  }
+  ['tvLvAdd','tvLvSet'].forEach(function(f){
+    var o=window[f];if(typeof o!=='function')return;
+    window[f]=function(){var r=o.apply(this,arguments);try{var h=document.getElementById('sub-cd');if(h&&h.offsetParent)renderCD()}catch(e){}return r};
+  });
+
+  /* ---- trang Lịch cơ điện ---- */
+  window.renderCD=function(){
+    var host=document.getElementById('sub-cd');if(!host)return;
+    var uid=cdUid();
+    if(!uid){host.innerHTML='<div class="card" style="padding:24px;text-align:center;color:var(--muted)">Chọn đơn vị ở trên để xem lịch cơ điện.</div>';return}
+    var d=cdDate(),mgr=cdCanMgr(),can=false;try{can=canAssign()}catch(e){}
+    var unit=(S.units||[]).find(function(u){return u.id===uid})||{},cdu=cdUnitRec(),isCd=!!unit.cdUnit;
+    if(isCd)cdEnsureAsg(uid,d);
+    var cfg=unit.checklist||{},zones=isCd?(cfg.rooms||[]):[],rec=hkAsgRec(uid,d),party=!!(rec&&rec.cdParty);
+    var banner='';
+    if(!cdu)banner='<div class="card" style="border-left:4px solid #b45309"><b>Chưa có đơn vị "'+CD_UNIT_NAME+'".</b> Lịch khung giờ, phân công và ảnh của kỹ thuật nằm trong đơn vị riêng này. '+
+      (mgr?'<button class="btn btn-pri btn-sm" style="margin-left:8px" onclick="cdCreateUnit()">Tạo đơn vị '+CD_UNIT_NAME+'</button>':'<span style="color:var(--muted)">Nhờ quản lý tạo.</span>')+'</div>';
+    else if(!isCd)banner='<div class="card" style="border-left:4px solid #2563eb">Đang xem đơn vị <b>'+esc(unit.name||'')+'</b>. Lịch cơ điện nằm ở đơn vị <b>'+esc(cdu.name)+'</b>. <button class="btn btn-pri btn-sm" style="margin-left:8px" onclick="cdOpenUnit()">Mở đơn vị '+esc(cdu.name)+'</button></div>';
+    else if(!cfg.enabled||zones.length!==CD_ROOMS.length||zones.some(function(z){return CD_ROOMS.indexOf(z)<0}))
+      banner='<div class="card" style="border-left:4px solid #b45309"><b>Danh sách khung giờ chưa theo lịch 12/2026 ('+CD_ROOMS.length+' khung).</b> '+(mgr?'<button class="btn btn-pri btn-sm" style="margin-left:8px" onclick="cdSetupZones()">Cập nhật theo lịch</button>':'')+'</div>';
+    else if(isCd&&!Object.keys(cdWho(uid)).length)
+      banner='<div class="card" style="border-left:4px solid #b45309">Chưa tìm thấy tài khoản <b>Phạm Văn Hải</b>, <b>Vũ Tiến Dũng</b> trong đơn vị này. Tạo ở Thiết lập → Tài khoản, vai trò "🔧 Nhân viên kỹ thuật", gán đơn vị '+esc(CD_UNIT_NAME)+'; lịch sẽ tự giao theo khung giờ.</div>';
+
+    var counts={},rows=CD_SLOTS.filter(function(s){return !s.party||party}).map(function(s){
+      var z=cdRoom(s),st=isCd?cdState(uid,d,z):{st:'wait'},b=CD_ST[st.st];counts[st.st]=(counts[st.st]||0)+1;
+      var names=isCd?cdNames(rec,z):[],ph=st.c&&st.c.photos?st.c.photos.length:0;
+      var whoTxt=names.length?esc(names.join(', ')):(s.w.length?'<span class="tv-sub">'+esc(s.w.map(function(k){return CD_STAFF_NAME[CD_STAFF_KEYS.indexOf(k)]}).join(', '))+' (chưa giao)</span>':'<span style="color:#b45309">Chưa chọn người</span>');
+      return '<tr class="cd-r cd-'+st.st+'"><td class="tv-time"><span class="cd-time cd-'+s.ca+'">'+esc(s.s+' – '+s.e)+'</span></td><td><b>'+esc(s.n)+'</b></td><td>'+whoTxt+'</td>'+
+        '<td><span class="tv-lvs" style="--sc:'+b[1]+'">'+b[0]+'</span>'+(st.at?'<div class="tv-sub">xong '+isoHM(st.at)+(st.lateDone?' · <b style="color:#dc2626">trễ giờ</b>':'')+'</div>':'')+'</td><td>'+ph+' ảnh</td></tr>';
+    }).join('');
+    var nLate=(counts.late||0)+(counts.miss||0),nDone=(counts.ok||0)+(counts.sub||0),nAll=CD_SLOTS.filter(function(s){return !s.party||party}).length;
+
+    var dow=cdDow(d),wk=CD_WEEK[dow];
+    var wkHtml='<table class="tv-tbl"><thead><tr><th></th>'+CD_STAFF_NAME.map(function(n){return '<th>'+esc(n)+'</th>'}).join('')+'</tr></thead><tbody>'+
+      [['s','Sáng 10:00 – 11:00'],['c','Chiều 14:00 – 15:30']].map(function(x){return '<tr><td class="tv-time">'+x[1]+'</td>'+CD_STAFF_KEYS.map(function(k){return '<td>'+esc(wk[k][x[0]])+'</td>'}).join('')+'</tr>'}).join('')+'</tbody></table>';
+
+    var m=(rec&&rec.cd)||{},mv=function(k){return m[k]?esc(m[k]):'<span class="tv-sub">—</span>'};
+    var team=cdStaff(uid),noonSel=(mgr||can)&&isCd?'<select class="tv-in" onchange="cdNoon(this.value)"><option value="">— Chọn người trực trưa —</option>'+team.map(function(p){return '<option value="'+esc(p.id)+'"'+(rec&&rec.cdNoon===p.id?' selected':'')+'>'+esc(p.name)+'</option>'}).join('')+'</select>':'<b>'+esc((rec&&rec.cdNoonN)||'Chưa chọn')+'</b>';
+
+    var swap='';
+    if(isCd&&can){
+      var have={};Object.keys((rec&&rec.a)||{}).forEach(function(z){asgIds(rec,z).forEach(function(i){have[i]=(have[i]||0)+1})});
+      var from=Object.keys(have).map(function(i){return '<option value="'+esc(i)+'">'+esc((rec.n||{})[i]||i)+' ('+have[i]+' khung)</option>'}).join('');
+      var seen={};team.forEach(function(p){seen[p.id]=1});
+      var oth=(S.users||[]).filter(function(u){return u.active!==false&&u.role!=='admin'&&!seen[u.id]});
+      var to=team.map(function(p){return '<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>'}).join('')+(oth.length?'<optgroup label="Ngoài tổ">'+oth.map(function(u){return '<option value="'+esc(u.id)+'">'+esc(u.fullName||u.username)+'</option>'}).join('')+'</optgroup>':'');
+      swap='<div class="card"><div class="tv-sec">Thay người vắng mặt</div>'+(from?'<div class="tv-swap"><select id="cdSwFrom" class="tv-in"><option value="">— Người vắng —</option>'+from+'</select><span>→</span><select id="cdSwTo" class="tv-in"><option value="">— Người thay —</option>'+to+'</select><button class="btn btn-pri btn-sm" onclick="cdSwap(\''+esc(uid)+'\',\''+esc(d)+'\')">Chuyển khung giờ</button></div><div class="tv-sub" style="margin-top:8px">Chuyển mọi khung giờ trong ngày của người vắng sang người thay. Đổi từng khung: mở thẻ ở Việc khung giờ, bấm tên.</div>':'<div class="tv-sub">Chưa có phân công trong ngày.</div>')+'</div>';
+    }
+
+    host.innerHTML='<div class="tv-wrap">'+
+      '<div class="card tv-head"><div><div class="tv-title">🔧 Lịch cơ điện theo khung giờ</div><div class="tv-sub">Ca sáng 07:00 – 11:30 · ca chiều 13:00 – 17:00. Mỗi khung giờ đủ tiêu chí và ảnh mới tính là xong; quá giờ chưa xong thì chuyển đỏ.</div></div>'+
+      '<div class="tv-ctl"><button class="btn btn-ghost btn-sm" onclick="cdShift(-1)" aria-label="Ngày trước">◀</button><input type="date" value="'+esc(d)+'" onchange="cdSetDate(this.value)"><button class="btn btn-ghost btn-sm" onclick="cdShift(1)" aria-label="Ngày sau">▶</button>'+
+      '<label class="tv-party"><input type="checkbox" '+(party?'checked ':'')+(mgr&&isCd?'':'disabled ')+'onchange="cdParty(this.checked)"> Ngày có tiệc</label>'+
+      (isCd?'<button class="btn btn-ghost btn-sm" onclick="S._chkDate=\''+esc(d)+'\';goSub(\'unit\',\'checks\')">Mở Việc khung giờ</button><button class="btn btn-ghost btn-sm" onclick="goSub(\'unit\',\'mt\')">Báo lỗi, sự cố (Cơ điện)</button>':'')+
+      (mgr&&isCd?'<button class="btn btn-ghost btn-sm" onclick="cdSetupZones()">Thiết lập khung giờ</button>':'')+
+      '</div></div>'+banner+
+      (isCd?'<div class="cd-kpis"><div class="cd-k"><b>'+nDone+'/'+nAll+'</b><span>khung giờ đã xong</span></div><div class="cd-k'+(nLate?' bad':'')+'"><b>'+nLate+'</b><span>quá giờ, chưa làm</span></div>'+
+        '<div class="cd-k"><b>'+mv('eAM')+' → '+mv('ePM')+'</b><span>⚡ công tơ điện sáng → chiều</span></div><div class="cd-k"><b>'+mv('wAM')+' → '+mv('wPM')+'</b><span>💧 đồng hồ nước sáng → chiều</span></div></div>':'')+
+      (isCd?'<div class="card"><div class="tv-sec">Việc theo khung giờ — '+esc(CD_THU[dow])+', '+esc(d)+(party?' · <span class="tv-dish">NGÀY CÓ TIỆC</span>':'')+'</div>'+
+        '<div class="tv-scroll"><table class="tv-tbl cd-tbl"><thead><tr><th>Giờ</th><th>Việc</th><th>Người phụ trách</th><th>Trạng thái</th><th>Ảnh</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+
+        '<div class="cd-noon">🍚 11:30 – 13:00 nghỉ trưa · người trực điện thoại, có mặt trong 10 phút: '+noonSel+'</div></div>':'')+
+      (isCd&&party?'<div class="card"><div class="tv-sec">Người trực tiệc tối</div>'+cdPickHtml(uid,d,CD_PARTY[0])+'<div class="tv-sub" style="margin-top:8px">Người được chọn thấy thẻ "Trực tiệc tối" ở Việc khung giờ, chụp ảnh khi xong. Bố trí nghỉ bù.</div></div>':'')+
+      swap+(isCd?cdLvHtml(uid,d):'')+
+      '<div class="card"><div class="tv-sec">Chuyên đề bảo trì hôm nay — '+esc(CD_THU[dow])+'</div>'+wkHtml+'</div>'+
+      '<div class="card"><div class="tv-sec">Thời gian phản hồi yêu cầu, sự cố</div><table class="tv-tbl"><thead><tr><th>Mức</th><th>Ví dụ</th><th>Có mặt</th><th>Xử lý xong</th></tr></thead><tbody>'+
+        '<tr><td><b>1. Khẩn cấp</b></td><td>Mất điện, kẹt thang máy, rò nước lớn, chuông báo cháy, chập cháy</td><td>5 phút</td><td>Ngay; báo Giám đốc tòa nhà</td></tr>'+
+        '<tr><td><b>2. Ảnh hưởng khách</b></td><td>Phòng khách sạn mất điều hòa, nước nóng, wifi; sự cố giờ tiệc</td><td>15 phút</td><td>60 phút hoặc đổi phòng</td></tr>'+
+        '<tr><td><b>3. Thông thường</b></td><td>Bóng đèn hỏng, vòi rỉ, cửa kẹt, ổ cắm lỏng</td><td>Trong ca</td><td>Trong ngày</td></tr>'+
+        '<tr><td><b>4. Cần vật tư</b></td><td>Thay thiết bị, sửa chữa lớn</td><td>Trong ca (khảo sát)</td><td>Báo hẹn trong 24 giờ</td></tr></tbody></table>'+
+        '<div class="tv-sub" style="margin-top:8px">Báo lỗi và theo dõi thời hạn ở mục Cơ điện. Ngoài giờ (17:00 – 07:00) Bảo vệ tiếp nhận và gọi kỹ thuật trực.</div></div>'+
+      '</div>';
+  };
+
+  /* ---- kiểu ---- */
+  try{
+    var st=document.createElement('style');st.id='cd-style';
+    st.textContent=
+      '.cd-time{display:inline-block;font-size:11px;font-weight:800;color:#fff;border-radius:6px;padding:2px 7px;white-space:nowrap;background:#334155}'+
+      '.cd-time.cd-s{background:#b45309}.cd-time.cd-c{background:#15803d}.cd-time.cd-p{background:#be123c}'+
+      '.cd-r.cd-late td,.cd-r.cd-miss td{background:#fef2f2}'+
+      '.cd-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}'+
+      '.cd-k{background:var(--panel,#fff);border:1px solid var(--line,#e5e7eb);border-radius:12px;padding:10px 12px;display:flex;flex-direction:column;gap:2px}'+
+      '.cd-k b{font-size:18px}.cd-k span{font-size:12px;color:var(--muted)}.cd-k.bad{border-color:#fca5a5;background:#fef2f2}.cd-k.bad b{color:#dc2626}'+
+      '.cd-noon{margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:13.5px;padding:8px 10px;background:#f3f4f6;border-radius:8px}'+
+      '.cd-box{border:1px solid #fcd34d;background:#fffbeb;border-radius:12px;padding:12px 14px;margin-bottom:14px}'+
+      '.cd-bh{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:15px;margin-bottom:6px}'+
+      '.cd-ul{padding-left:18px;margin:2px 0 6px;font-size:13.5px;line-height:1.5}'+
+      '.cd-who{font-weight:800;font-size:12.5px;color:#92400e;margin-top:4px}'+
+      '.cd-wk{font-weight:800;color:#1e3a8a;font-size:13px;margin:2px 0}'+
+      '.cd-meter{display:flex;gap:12px;flex-wrap:wrap;margin-top:6px}.cd-ml{display:flex;flex-direction:column;gap:3px;font-size:12.5px;font-weight:700}.cd-ml small{font-weight:400;color:var(--muted)}.cd-mi{width:150px}'+
+      'body.cd-mode #sub-checks .room-grid,body.cd-mode .td-rooms{grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}'+
+      'body.cd-mode #sub-checks .room,body.cd-mode .td-rm{text-align:left;padding:10px 12px 11px;font-size:15px;font-weight:600;line-height:1.35;min-height:0;border-radius:12px}'+
+      'body.cd-mode #pg-today .td-kpis{display:none}'+
+      'body.cd-mode section.cs.cs-mb{display:none!important}'+
+      'body.cd-mode :is(#sub-checks .room,.td-rm) :has(> .cd-time){display:block!important;text-align:left}'+
+      'body.cd-mode .cd-nm{display:block;color:var(--txt,#0f172a);font-weight:650;margin-top:5px}'+
+      'body.cd-mode .cd-own{display:block;font-size:12px;font-weight:600;color:#475569;margin-top:3px}'+
+      'body.cd-mode .cd-lt{display:inline-block;margin-top:4px;font-size:11px;font-weight:800;color:#fff;background:#dc2626;border-radius:6px;padding:1px 7px}'+
+      'body.cd-mode .cd-latecard{box-shadow:inset 0 0 0 2px #dc2626}'+
+      '#sub-cd,#sub-cd .tv-wrap,#sub-cd .tv-wrap>*{min-width:0;max-width:100%}'+
+      '@media (max-width:760px){.cd-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}'+
+      '@media (max-width:560px){#sub-cd .cd-tbl thead{display:none}#sub-cd .cd-tbl,#sub-cd .cd-tbl tbody{display:block}#sub-cd .cd-tbl tr{display:grid;grid-template-columns:104px minmax(0,1fr);gap:3px 10px;padding:9px 6px;border-top:1px solid var(--line,#e5e7eb)}#sub-cd .cd-tbl td{border:0;padding:0;background:none!important}#sub-cd .cd-tbl td:nth-child(n+3){grid-column:2;font-size:12.5px}#sub-cd .cd-tbl tr.cd-late,#sub-cd .cd-tbl tr.cd-miss{background:#fef2f2}#sub-cd .tv-tbl:not(.cd-tbl){font-size:12.5px}}'+
+      '@media (max-width:560px){body.cd-mode #sub-checks .room-grid,body.cd-mode .td-rooms{grid-template-columns:repeat(2,minmax(0,1fr))}body.cd-mode #sub-checks .room{font-size:14px}}';
+    document.head.appendChild(st);
+  }catch(e){console.warn('cd style',e)}
+
+  try{
+    if(!document.getElementById('sub-cd')){
+      var anchor=document.getElementById('sub-mt')||document.getElementById('sub-plan');
+      var box=document.createElement('div');box.className='sub';box.id='sub-cd';
+      anchor.parentNode.insertBefore(box,anchor.nextSibling);
+    }
+  }catch(e){console.warn('cd host',e)}
+  try{if(typeof SIDE_IC==='object'&&!SIDE_IC.cd)SIDE_IC.cd='ti-tool'}catch(e){}
+  function cdTitle(){
+    var hd=document.querySelector('#pg-unit .ws-head');if(!hd)return;
+    var u=(S.units||[]).find(function(x){return x.id===cdUid()});
+    try{setPageTitle(hd,(typeof SIDE_IC==='object'&&SIDE_IC.cd)||'ti-tool','Lịch cơ điện',u?esc(u.name):'')}catch(e){}
+    try{renderEvgTabs(hd,'cd')}catch(e){}
+    try{var sel=document.getElementById('wsUnitSel');if(sel&&sel.parentElement)sel.parentElement.style.display='none'}catch(e){}
+    try{if(S._curTab==='unit')renderSide()}catch(e){}
+  }
+
+  /* ---- chữ hiển thị khi đang ở đơn vị cơ điện: "phòng" → "việc", "dọn" → "làm" ---- */
+  var CD_WORDS=[
+    [/Chưa gán loại phòng.*$/,''],
+    [/Phân công dọn phòng/g,'Phân công việc khung giờ'],
+    [/Phân công buồng phòng/g,'Phân công kỹ thuật'],
+    [/Kiểm tra lại phòng/g,'Kiểm tra lại việc'],
+    [/Kiểm tra phòng/g,'Việc khung giờ'],
+    [/kiểm tra phòng/g,'việc khung giờ'],
+    [/Sơ đồ phòng/g,'Sơ đồ khung giờ'],
+    [/Danh sách phòng/g,'Danh sách khung giờ'],
+    [/Bẩn\s*[–-]\s*cần dọn/g,'Chưa làm'],
+    [/phòng bẩn cần dọn/g,'việc cần làm'],
+    [/Phòng cần dọn/g,'Việc cần làm'],[/phòng cần dọn/g,'việc cần làm'],
+    [/Đang dọn/g,'Đang làm'],[/đang dọn/g,'đang làm'],
+    [/([Dd])ọn phòng/g,function(m,a){return a==='D'?'Làm việc':'làm việc'}],
+    [/phòng chưa sạch/g,'việc chưa đạt'],
+    [/Phiếu kiểm tra phòng/g,'Phiếu việc khung giờ'],
+    [/Minibar trong phòng/g,'Vật tư'],
+    [/Tình trạng phòng/g,'Tình trạng việc'],
+    [/Sẵn sàng bán/g,'Sẵn sàng'],[/Không bán/g,'Không áp dụng'],[/không bán/g,'không áp dụng'],
+    [/Có khách/g,'Đang dùng'],
+    [/Chưa rõ/g,'Chưa làm'],
+    [/(\d+) phòng(?![a-zà-ỹ])/g,'$1 việc'],
+    [/(^|[^A-Za-zÀ-ỹ])dọn(?![A-Za-zÀ-ỹ])/g,'$1làm'],[/(^|[^A-Za-zÀ-ỹ])Dọn(?![A-Za-zÀ-ỹ])/g,'$1Làm']
+  ];
+  function cdFix(v){
+    var s=v;
+    for(var j=0;j<CD_ROOMS.length;j++){var z=CD_ROOMS[j];if(s.indexOf(z)>=0){s=s.split('P.'+z).join(z).split('Phòng '+z).join(z);return s}}
+    for(var i=0;i<CD_WORDS.length;i++)s=s.replace(CD_WORDS[i][0],CD_WORDS[i][1]);
+    if(s.toLowerCase().indexOf('buồng phòng')<0){
+      var NOT='(?<![A-Za-zÀ-ỹ])(?<!Văn |văn |VĂN |buồng |Buồng |BUỒNG |dự |Dự |đặt |Đặt |trả |Trả |nhận |Nhận |xà |Xà |XÀ )';
+      s=s.replace(new RegExp(NOT+'phòng(?![A-Za-zÀ-ỹ])','g'),'việc').replace(new RegExp(NOT+'Phòng(?![A-Za-zÀ-ỹ])','g'),'Việc').replace(new RegExp(NOT+'PHÒNG(?![A-Za-zÀ-ỹ])','g'),'VIỆC');
+    }
+    return s;
+  }
+  function cdSkip(n){var p=n.parentNode;while(p&&p!==document.body){if(p.id==='sub-cd'||p.id==='cdBox'||(p.classList&&(p.classList.contains('cd-nm')||p.classList.contains('cd-own'))))return true;var nn=p.nodeName;if(nn==='SCRIPT'||nn==='STYLE'||nn==='TEXTAREA')return true;p=p.parentNode}return false}
+  function cdViewDate(){try{var t=document.getElementById('pg-today');if(t&&t.offsetParent)return localToday()}catch(e){}return S._chkDate||localToday()}
+  function cdChips(uid){
+    var date=cdViewDate(),rec=hkAsgRec(uid,date);
+    document.querySelectorAll('#sub-checks .room, .td-rooms .td-rm').forEach(function(card){
+      var w=document.createTreeWalker(card,NodeFilter.SHOW_TEXT,null),n,hit=null;
+      while((n=w.nextNode())){var v=n.nodeValue.trim().replace(/^(P\.|Phòng )/,'');if(CD_ROOMS.indexOf(v)>=0){hit=[n,v];break}}
+      var key=hit?hit[1]+'|'+date:'';
+      if(card.getAttribute('data-cdc')===key)return;
+      if(!hit)return;
+      card.setAttribute('data-cdc',key);
+      var s=cdSlotOf(hit[1]),st=cdState(uid,date,hit[1]),par=hit[0].parentNode;
+      var t=document.createElement('span');t.className='cd-time cd-'+s.ca;t.textContent=s.s+' – '+s.e;
+      var nm=document.createElement('span');nm.className='cd-nm';nm.textContent=s.n;
+      par.insertBefore(t,hit[0]);par.insertBefore(nm,hit[0]);
+      var names=cdNames(rec,hit[1]);
+      var ow=document.createElement('span');ow.className='cd-own';ow.textContent='Phụ trách: '+(names.length?names.join(', '):'chưa giao');par.insertBefore(ow,hit[0]);
+      if(st.st==='late'||st.st==='miss'){var lt=document.createElement('span');lt.className='cd-lt';lt.textContent=st.st==='late'?'QUÁ GIỜ':'KHÔNG LÀM';par.insertBefore(lt,hit[0]);card.classList.add('cd-latecard')}
+      par.removeChild(hit[0]);
+    });
+  }
+  function cdRelabel(){
+    if(!S.user)return;
+    var uid=cdUid(),on=cdIsUnit(uid);
+    if(document.body.classList.contains('cd-mode')!==on)document.body.classList.toggle('cd-mode',on);
+    if(!on)return;
+    cdChips(uid);
+    try{cdBoxInModal()}catch(e){console.warn('cd box',e)}
+    var dt=document.querySelector('#dfModal textarea');if(dt&&dt.placeholder!=='VD: Aptomat tủ điện tầng 2 nhảy liên tục, đèn hành lang T3 chập chờn')dt.placeholder='VD: Aptomat tủ điện tầng 2 nhảy liên tục, đèn hành lang T3 chập chờn';
+    var nt=document.getElementById('chkNote');if(nt&&nt.placeholder!=='VD: đã siết lại đầu cốt tủ điện T2, chỉ số bình thường')nt.placeholder='VD: đã siết lại đầu cốt tủ điện T2, chỉ số bình thường';
+    var roots=[document.getElementById('pg-unit'),document.getElementById('pg-today'),document.getElementById('sideNav'),document.getElementById('bottomNav')];
+    document.querySelectorAll('.modal-overlay,.modal,[id$="Modal"]').forEach(function(m){roots.push(m)});
+    roots.filter(Boolean).forEach(function(root){
+      var w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,null),n;
+      while((n=w.nextNode())){
+        var v=n.nodeValue;if(!v||!/hòng|ọn|khách|bán|rõ/.test(v))continue;
+        if(cdSkip(n))continue;
+        var nv=cdFix(v);if(nv!==v)n.nodeValue=nv;
+      }
+      root.querySelectorAll('[title],[placeholder],[aria-label]').forEach(function(el){
+        if(el.closest('#sub-cd,#cdBox'))return;
+        ['title','placeholder','aria-label'].forEach(function(a){var v=el.getAttribute(a);if(v&&/hòng|ọn|khách|bán|rõ/.test(v)){var nv=cdFix(v);if(nv!==v)el.setAttribute(a,nv)}});
+      });
+    });
+  }
+  window.cdRelabel=cdRelabel;
+  try{
+    var cdPending=false,cdMo=new MutationObserver(function(){
+      if(cdPending)return;cdPending=true;
+      setTimeout(function(){cdPending=false;try{cdRelabel()}catch(e){console.warn('cd relabel',e)}cdMo.takeRecords()},40);
+    });
+    cdMo.observe(document.body,{childList:true,subtree:true,characterData:true});
+    /* thẻ quá giờ: làm mới mỗi phút khi đang xem */
+    setInterval(function(){try{if(!cdIsUnit(cdUid()))return;document.querySelectorAll('[data-cdc]').forEach(function(c){c.removeAttribute('data-cdc')});var c=document.getElementById('sub-checks');if(c&&c.offsetParent)renderChecks();var h=document.getElementById('sub-cd');if(h&&h.offsetParent&&!h.contains(document.activeElement))renderCD()}catch(e){}},60000);
+  }catch(e){console.warn('cd observer',e)}
+
+  /* ---- danh sách thiết bị khi báo lỗi ở đơn vị cơ điện ---- */
+  try{
+    var cdDf0=window.dfEquip;
+    if(typeof cdDf0==='function')window.dfEquip=function(t){
+      var r=cdDf0.apply(this,arguments);
+      try{
+        var id=dfUid(t),u=(S.units||[]).find(function(x){return x.id===id});
+        if(!u||!u.cdUnit)return r;
+        if(u.checklist&&u.checklist.equip&&u.checklist.equip.length)return r;
+        if(u.mtEquip&&u.mtEquip.length)return r;
+        return CD_EQUIP;
+      }catch(e){}
+      return r;
+    };
+    /* lưu lại phân công (hàm gốc dựng lại bản ghi): giữ các trường của lịch cơ điện */
+    var cdSave0=window.saveAsg;
+    if(typeof cdSave0==='function')window.saveAsg=function(){
+      var ed=S._asgEd,keep=null,u0,d0,F=['cdInit','cdParty','cdNoon','cdNoonN','cd','lv'];
+      try{if(ed){u0=ed.uid;d0=ed.date;var r0=hkAsgRec(u0,d0);if(r0){keep={};F.forEach(function(k){if(r0[k]!=null)keep[k]=JSON.parse(JSON.stringify(r0[k]))})}}}catch(e){}
+      var r=cdSave0.apply(this,arguments);
+      try{if(keep&&Object.keys(keep).length){var r1=hkAsgRec(u0,d0);if(r1){var ch=0;Object.keys(keep).forEach(function(k){if(r1[k]==null){r1[k]=keep[k];ch++}});if(ch)persist()}}}catch(e){console.warn('cd keep',e)}
+      try{var h=document.getElementById('sub-cd');if(h&&h.offsetParent)renderCD()}catch(e){}
+      return r;
+    };
+  }catch(e){console.warn('cd wraps',e)}
+
+  /* ---- mục con: Lễ tân và Tạp vụ không áp dụng cho đơn vị cơ điện ---- */
+  try{
+    var cdSA=window.subAllowed;
+    if(typeof cdSA==='function')window.subAllowed=function(t,e){
+      if(t==='unit'&&(e==='fo'||e==='tv')&&cdIsUnit(cdUid()))return false;
+      return cdSA.apply(this,arguments);
+    };
+  }catch(e){console.warn('cd subAllowed',e)}
+  try{
+    var cdGo=window.goSub;
+    window.goSub=function(t,e){
+      var r;
+      if(t==='unit'&&(e==='fo'||e==='tv')&&cdIsUnit(cdUid()))e='cd';
+      try{r=cdGo.call(this,t,e)}
+      catch(err){if(!(t==='unit'&&e==='cd'&&S._sub&&S._sub.unit==='cd'))throw err}
+      try{if(t==='unit'&&S._sub&&S._sub.unit==='cd'){cdTitle();renderCD()}}catch(err2){console.warn('cd sub',err2)}
+      try{if(t==='unit'&&S._sub&&S._sub.unit==='checks'&&cdIsUnit(cdUid())&&cdEnsureAsg(cdUid(),S._chkDate||localToday()))renderChecks()}catch(err3){}
+      return r;
+    };
+  }catch(e){console.warn('cd goSub',e)}
+})();
+</script>
+
+</body>
 </html>
