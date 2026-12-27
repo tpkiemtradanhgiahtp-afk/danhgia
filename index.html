@@ -2537,7 +2537,7 @@ function evcToday(){
    Chỉ đọc dữ liệu đã lưu. Riêng cài đặt và điểm cộng/trừ lưu thêm vào S.rlevel (bản ghi id "kpi…",
    không có unitId nên các phần khác bỏ qua) để đồng bộ như dữ liệu sẵn có. Không đổi logic cũ. */
 (function(){
-  var GROUPS={hk:'Buồng phòng',tv:'Tạp vụ',cd:'Cơ điện',sup:'Giám sát'};
+  var GROUPS={hk:'Buồng phòng',tv:'Tạp vụ',cd:'Kỹ thuật – Cơ điện',sup:'Giám sát'};
   var GKEYS=Object.keys(GROUPS);
   var SAFETY=/pccc|báo cháy|chữa cháy|thang máy|chập|tủ điện/i;
   var MIN_WORK=10;
@@ -2554,7 +2554,7 @@ function evcToday(){
   /* ---------- cài đặt ---------- */
   function defCfg(){
     var g={};GKEYS.forEach(function(k){g[k]={w:[40,25,25,10],t:[[80,65,75],[85,70,80],[90,80,85],[95,85,90]]}});
-    return {start:'2027-01',groups:g,staffStart:{}};
+    return {start:'2027-01',groups:g,staffStart:{},minWork:MIN_WORK};
   }
   function rec(id){return (S.rlevel||[]).find(function(r){return r&&r.id===id})||null}
   function saveRec(id,data){
@@ -2568,6 +2568,7 @@ function evcToday(){
     if(c.start)d.start=c.start;
     GKEYS.forEach(function(k){var g=c.groups&&c.groups[k];if(g){if(g.w)d.groups[k].w=g.w.slice();if(g.t)d.groups[k].t=g.t.map(function(x){return x.slice()})}});
     d.staffStart=Object.assign({},c.staffStart||{});
+    if(c.minWork>=1)d.minWork=c.minWork;
     return d;
   }
   function getAdj(month,key){var r=rec('kpiadj_'+month+'_'+encKey(key));return (r&&r.kpi)||{pts:0,why:''}}
@@ -2581,7 +2582,7 @@ function evcToday(){
   function pct(a,b){return b>0?a/b*100:null}
   function r1(v){return v==null?null:Math.round(v*10)/10}
   function show(v,suf){return v==null?'–':r1(v)+(suf||'')}
-  function rating(total,work){if(total==null||work<MIN_WORK)return 'Chưa đủ dữ liệu';return total>=90?'A':total>=80?'B':total>=65?'C':'D'}
+  function rating(total,work,min){if(work<min)return 'Chưa đủ dữ liệu ('+work+'/'+min+' việc)';if(total==null)return 'Chưa đủ dữ liệu';return total>=90?'A':total>=80?'B':total>=65?'C':'D'}
 
   /* ---------- tải đủ dữ liệu của tháng trước khi tính ---------- */
   async function loadMonth(month){
@@ -2635,6 +2636,10 @@ function evcToday(){
   function isTech(id){var u=id&&(S.users||[]).find(function(x){return x.id===id});return !!(u&&u.role!=='admin'&&acctPerms(u).mt_do)}
 
   /* ---------- tính KPI nhân viên ---------- */
+  /* tài khoản quản trị là lãnh đạo: không chấm KPI (gồm cả tài khoản quản trị gốc nằm trong danh sách đơn vị) */
+  function isBoss(id){
+    return (S.users||[]).some(function(u){return u.id===id&&u.role==='admin'})||(S.units||[]).some(function(u){return u.id===id&&u.isAdmin})||(!!S.user&&S.user.isAdmin&&S.user.id===id);
+  }
   function compute(month){
     var cfg=getCfg(),from=month+'-01',end=lastDay(month),today=localToday();
     var yd=evcAdd(today,-1),cut=end<yd?end:yd;   /* việc chưa làm chỉ tính đến hết hôm qua */
@@ -2783,6 +2788,7 @@ function evcToday(){
       if(u&&P[u.id])P[u.id].evals++;
     });
 
+    var ghost=0;
     var people=Object.keys(P).map(function(k){
       var p=P[k],g;
       if(p.role==='tv_staff')g='tv';
@@ -2808,14 +2814,18 @@ function evcToday(){
       var base=(sw&&(C!=null||T!=null||Q!=null))?sv/sw:null;
       var vp=window.vpPenalty?vpPenalty(p.key,month):0;
       var adj=getAdj(month,p.key),total=base==null?null:Math.max(0,Math.min(100,base+(+adj.pts||0)-vp));
-      return Object.assign(p,{group:g,C:C,T:T,Q:Q,U:U,target:tg,base:base,vp:vp,adj:+adj.pts||0,why:adj.why||'',total:total,count:work,rank:rating(total==null?null:r1(total),work),
+      return Object.assign(p,{group:g,C:C,T:T,Q:Q,U:U,target:tg,base:base,vp:vp,adj:+adj.pts||0,why:adj.why||'',total:total,count:work,rank:rating(total==null?null:r1(total),work,cfg.minWork),
         unitNames:Object.keys(p.units).map(function(i){return (uMap[i]||{}).name}).filter(Boolean).join(', ')});
-    }).filter(function(p){return !p.admin&&(p.count>0)});
+    }).filter(function(p){
+      if(p.admin||isBoss(p.key)||!(p.count>0))return false;
+      if(p.name==='?'){ghost+=p.count;return false}
+      return true;
+    });
     people.sort(function(a,b){return GKEYS.indexOf(a.group)-GKEYS.indexOf(b.group)||(b.total==null?-1:b.total)-(a.total==null?-1:a.total)});
     var keep={};people.forEach(function(p){keep[p.key]=p});
     detail=detail.filter(function(d){return keep[d.key]}).sort(function(a,b){return a.name.localeCompare(b.name)||a.date.localeCompare(b.date)});
     excluded.sort(function(a,b){return a.date.localeCompare(b.date)});
-    return {month:month,people:people,units:uKpi,detail:detail,excluded:excluded,cfg:cfg,cut:cut,trial:month<=cfg.start,open:end>=today};
+    return {month:month,ghost:ghost,people:people,units:uKpi,detail:detail,excluded:excluded,cfg:cfg,cut:cut,trial:month<=cfg.start,open:end>=today};
   }
   window.kpiCompute=compute;
 
@@ -2860,6 +2870,7 @@ function evcToday(){
       '<input type="month" value="'+esc(ST.month)+'" onchange="kpiMonth(this.value)">'+
       '<button class="btn btn-ghost btn-sm" onclick="kpiReload()">Tính lại</button>'+
       '<button class="btn btn-pri btn-sm" onclick="kpiExport()"'+(!R||ST.busy?' disabled':'')+'>Xuất Excel</button>'+
+      '<button class="btn btn-pri btn-sm" onclick="kpiPdfMenu()"'+(!R||ST.busy?' disabled':'')+'>Xuất PDF</button>'+
       '<button class="btn btn-ghost btn-sm kpi-x" onclick="kpiClose()">Đóng ✕</button></div>'+
       '<div class="seg">'+tabs.map(function(t){return '<button class="'+(ST.tab===t[0]?'on':'')+'" onclick="kpiTab(\''+t[0]+'\')">'+t[1]+'</button>'}).join('')+'</div>'+
       warn+(note?'<div class="kpi-note">'+note+'</div>':'')+body+'</div>';
@@ -2897,7 +2908,7 @@ function evcToday(){
           cell(p.C,0)+cell(p.T,1)+cell(p.Q,2)+'<td>'+show(p.U)+'</td>'+
           '<td>'+(canEdit()?'<button class="btn btn-ghost btn-sm" data-k="'+esc(p.key)+'" onclick="kpiAdj(this.dataset.k)" title="'+esc(p.why)+'">'+(p.adj>0?'+':'')+p.adj+'</button>':(p.adj||0))+(p.vp?'<small class="kpi-bad">−'+p.vp+' vi phạm</small>':'')+'</td>'+
           '<td><b>'+show(p.total)+'</b></td><td><span class="kpi-rk kpi-'+(p.rank.length===1?p.rank:'n')+'">'+p.rank+'</span></td></tr>';
-      }).join('')+'</tbody></table></div><div class="kpi-note">Tỷ lệ hiển thị là số thực tế. Tổng điểm đã quy đổi theo mục tiêu của tháng. Dấu "–" là chưa có dữ liệu, trọng số được chia cho các chỉ số còn lại. Dưới '+MIN_WORK+' việc thì chưa xếp loại. Bấm tên nhân viên để xem từng việc và loại trừ.</div>'+exTable(R.excluded);
+      }).join('')+'</tbody></table></div><div class="kpi-note">Tỷ lệ hiển thị là số thực tế. Tổng điểm đã quy đổi theo mục tiêu của tháng. Dấu "–" là chưa có dữ liệu, trọng số được chia cho các chỉ số còn lại. Dưới '+R.cfg.minWork+' việc thì chưa xếp loại. Tài khoản quản trị không chấm KPI. Bấm tên nhân viên để xem từng việc và loại trừ.'+(R.ghost?' Có '+R.ghost+' việc giao cho tài khoản không còn tồn tại, không tính vào bảng.':'')+'</div>'+exTable(R.excluded);
   }
   function unitHtml(R){
     return '<div class="kpi-scroll"><table><thead><tr><th>Đơn vị</th><th>Tiêu chí đạt (50%)</th><th>Khắc phục đúng hạn (30%)</th><th>Đánh giá đúng chu kỳ (20%)</th><th>Lỗi tái phạm</th><th>Điểm đơn vị</th></tr></thead><tbody>'+
@@ -2907,7 +2918,7 @@ function evcToday(){
   function cfgHtml(R){
     var c=getCfg(),lbl=['Tháng 1','Tháng 2','Tháng 3','Từ tháng 4'];
     var inp=function(id,v){return '<input type="number" min="0" max="100" id="'+id+'" value="'+v+'">'};
-    return '<div class="kpi-flt">Tháng bắt đầu áp dụng: <input type="month" id="kpiStart" value="'+c.start+'"></div>'+
+    return '<div class="kpi-flt">Tháng bắt đầu áp dụng: <input type="month" id="kpiStart" value="'+c.start+'"> Số việc tối thiểu để xếp loại: <input type="number" min="1" max="1000" id="kpiMinWork" value="'+c.minWork+'"></div>'+
       GKEYS.map(function(g){var x=c.groups[g];
         return '<h4>'+GROUPS[g]+'</h4><div class="kpi-flt">Trọng số: Hoàn thành '+inp('kw_'+g+'_0',x.w[0])+' Đúng hạn '+inp('kw_'+g+'_1',x.w[1])+' Chất lượng '+inp('kw_'+g+'_2',x.w[2])+' Đơn vị '+inp('kw_'+g+'_3',x.w[3])+'</div>'+
           '<div class="kpi-scroll"><table class="kpi-tg"><thead><tr><th>Mục tiêu (%)</th><th>Hoàn thành</th><th>Đúng hạn</th><th>Chất lượng</th></tr></thead><tbody>'+
@@ -2921,6 +2932,7 @@ function evcToday(){
     var c=getCfg(),bad='';
     var num=function(id){var v=parseFloat(document.getElementById(id).value);if(!(v>=0&&v<=100))bad='Mỗi ô phải là số từ 0 đến 100';return v};
     c.start=document.getElementById('kpiStart').value||c.start;
+    var mw=Math.round(+document.getElementById('kpiMinWork').value);if(!(mw>=1&&mw<=1000))return toast('⚠️ Số việc tối thiểu phải từ 1 đến 1000');c.minWork=mw;
     GKEYS.forEach(function(g){
       c.groups[g].w=[0,1,2,3].map(function(i){return num('kw_'+g+'_'+i)});
       c.groups[g].t=c.groups[g].t.map(function(row,i){return row.map(function(v,j){return num('kt_'+g+'_'+i+'_'+j)})});
@@ -2983,6 +2995,119 @@ function evcToday(){
   };
 
   /* ---------- xuất Excel ---------- */
+  /* ---------- PDF: phiếu cá nhân hoặc bảng theo đơn vị, có chữ ký duyệt ---------- */
+  function f1(v){return v==null?'–':String(r1(v)).replace('.',',')}
+  /* mỗi người chỉ thuộc một đơn vị chính; sang đơn vị khác sửa lỗi / hỗ trợ không tính là người của đơn vị đó */
+  function homeUnit(p){
+    var u=(S.users||[]).find(function(x){return x.id===p.key}),all=availUnits();
+    if(u&&u.unitIds&&u.unitIds.length===1&&all.some(function(x){return x.id===u.unitIds[0]}))return u.unitIds[0];
+    var own=all.find(function(x){return p.group==='cd'?x.cdUnit:p.group==='tv'?x.tvUnit:false});
+    if(own)return own.id;
+    return Object.keys(p.units).sort(function(a,b){return p.units[b]-p.units[a]})[0]||'';
+  }
+  function inUnit(R,uid){return R.people.filter(function(p){return !uid||homeUnit(p)===uid}).sort(function(a,b){return (b.total==null?-1:b.total)-(a.total==null?-1:a.total)})}
+  function sheetHead(R,title,sub){
+    var m=R.month.split('-');
+    return '<div class="top"><div>TẬP ĐOÀN HƯNG THỊNH<br>——————</div><div>CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM<br>Độc lập - Tự do - Hạnh phúc<br>——————</div></div>'+
+      '<h1>'+title+'</h1><div class="sub">Tháng '+m[1]+' năm '+m[0]+(sub?' · '+sub:'')+(R.trial?' · Chạy thử, chỉ để tham khảo':'')+(R.open?' · Tạm tính (tháng chưa kết thúc)':'')+'</div>';
+  }
+  function signs(roles){
+    var d=new Date(nowMs()),p=function(n){return String(n).padStart(2,'0')};
+    return '<div class="ky">'+roles.map(function(x,i){var last=i===roles.length-1;
+      return '<div><i>'+(last?'Ngày '+p(d.getDate())+' tháng '+p(d.getMonth()+1)+' năm '+d.getFullYear():'&nbsp;')+'</i><b>'+x[0]+'</b><i>(Ký, ghi rõ họ tên'+(last?', đóng dấu':'')+')</i><div class="ten">'+esc(x[1]||'')+'</div></div>'}).join('')+'</div>';
+  }
+  function tbl(head,rows){return '<table><thead><tr>'+head.map(function(h){return '<th'+(h[1]?' style="width:'+h[1]+'"':'')+'>'+h[0]+'</th>'}).join('')+'</tr></thead><tbody>'+rows+'</tbody></table>'}
+  function td(x,c){return '<td'+(c?' class="'+c+'"':'')+'>'+x+'</td>'}
+  function unitSheet(R,uid){
+    var u=R.units.find(function(x){return x.id===uid}),list=inUnit(R,uid);
+    var rows=list.map(function(p,i){return '<tr>'+td(i+1,'c')+td('<b>'+esc(p.name)+'</b>')+td(esc(GROUPS[p.group]))+td(p.count,'c')+td(f1(p.C),'c')+td(f1(p.T),'c')+td(f1(p.Q),'c')+td(f1(p.U),'c')+
+      td((p.adj>0?'+':'')+f1(p.adj),'c')+td(p.vp?'−'+f1(p.vp):'–','c')+td('<b>'+f1(p.total)+'</b>','c')+td(p.rank.length===1?p.rank:'Chưa đủ'+(p.count<R.cfg.minWork?' ('+p.count+'/'+R.cfg.minWork+')':''),'c nw')+'</tr>'}).join('')||'<tr><td colspan="12" class="c">Không có nhân viên có việc trong tháng</td></tr>';
+    var cnt={A:0,B:0,C:0,D:0},other=0;list.forEach(function(p){if(cnt[p.rank]!=null)cnt[p.rank]++;else other++});
+    var h='<section>'+sheetHead(R,'BẢNG TỔNG HỢP KPI NHÂN VIÊN',u?'Đơn vị: '+esc(u.name):'Toàn công ty');
+    if(u)h+='<h2>I. Chỉ số đơn vị</h2>'+tbl([['Tiêu chí đạt (%)'],['Số lỗi'],['Khắc phục đúng hạn (%)'],['Đánh giá đúng chu kỳ (%)'],['Lỗi tái phạm'],['Điểm đơn vị']],
+      '<tr>'+[f1(u.pass),u.nFail,f1(u.rem),f1(u.cyc),u.repeat,'<b>'+f1(u.score)+'</b>'].map(function(x){return td(x,'c')}).join('')+'</tr>');
+    else h+='<h2>I. Chỉ số các đơn vị</h2>'+tbl([['Đơn vị'],['Tiêu chí đạt (%)'],['Số lỗi'],['Khắc phục đúng hạn (%)'],['Đánh giá đúng chu kỳ (%)'],['Lỗi tái phạm'],['Điểm đơn vị']],
+      R.units.map(function(x){return '<tr>'+td(esc(x.name))+[f1(x.pass),x.nFail,f1(x.rem),f1(x.cyc),x.repeat,'<b>'+f1(x.score)+'</b>'].map(function(v){return td(v,'c')}).join('')+'</tr>'}).join(''));
+    h+='<h2>II. Kết quả nhân viên</h2>'+tbl([['STT','32px'],['Họ và tên'],['Bộ phận'],['Số việc','48px'],['Hoàn thành %','66px'],['Đúng hạn %','62px'],['Chất lượng %','66px'],['Điểm đơn vị','56px'],['Cộng/ trừ','46px'],['Trừ vi phạm','50px'],['Tổng điểm','50px'],['Xếp loại','88px']],rows)+
+      '<p>Tổng số: <b>'+list.length+'</b> người · A: '+cnt.A+' · B: '+cnt.B+' · C: '+cnt.C+' · D: '+cnt.D+' · Chưa xếp loại: '+other+'</p>'+
+      signs([['NGƯỜI LẬP',S.user.name],['TRƯỞNG BỘ PHẬN',''],['BAN LÃNH ĐẠO DUYỆT','']])+'</section>';
+    return h;
+  }
+  function personSheet(R,p){
+    var w=R.cfg.groups[p.group].w,val=[p.C,p.T,p.Q,p.U],tg=p.target;
+    var score=val.map(function(v,i){return v==null?null:i===3?v:Math.min(100,tg[i]>0?v/tg[i]*100:100)});
+    var sw=0;score.forEach(function(v,i){if(v!=null)sw+=w[i]});
+    var kpiRows=['Hoàn thành công việc','Đúng hạn','Chất lượng','Điểm đơn vị'].map(function(n,i){
+      var used=score[i]!=null&&p.base!=null;
+      return '<tr>'+td(i+1,'c')+td(n)+td(val[i]==null?'Chưa có dữ liệu':f1(val[i])+(i<3?'%':''),'c')+td(i<3?tg[i]+'%':'–','c')+td(w[i]+'%','c')+td(used?f1(w[i]*100/sw)+'%':'–','c')+td(used?f1(score[i]):'–','c')+'</tr>'}).join('');
+    var sum=function(label,x){return '<tr><td colspan="6" class="r">'+label+'</td><td class="c"><b>'+x+'</b></td></tr>'};
+    kpiRows+=sum('Điểm theo trọng số',f1(p.base))+sum('Cộng/trừ của quản lý'+(p.why?' ('+esc(p.why)+')':''),(p.adj>0?'+':'')+f1(p.adj))+(p.vp?sum('Trừ do vi phạm','−'+f1(p.vp)):'')+
+      sum('<b>TỔNG ĐIỂM</b>',f1(p.total))+sum('<b>XẾP LOẠI</b>',esc(p.rank));
+    var by={};
+    R.detail.forEach(function(d){if(d.key!==p.key)return;var o=by[d.unit]||(by[d.unit]={n:0,done:0,late:0,bad:0});o.n++;if(d.done)o.done++;if(d.onTime===false)o.late++;if(d.quality===false)o.bad++});
+    var work=Object.keys(by).map(function(n){var o=by[n];return '<tr>'+td(esc(n||'–'))+td(o.n,'c')+td(o.done,'c')+td(o.n-o.done,'c')+td(o.late,'c')+td(o.bad,'c')+'</tr>'}).join('');
+    var viol=(S.viol||[]).filter(function(v){return v&&!v.cfg&&v.who===p.key&&String(v.d).slice(0,7)===R.month&&v.st!=='cancel'&&v.act!=='Không vi phạm'}).sort(function(a,b){return a.at.localeCompare(b.at)});
+    var vrows=viol.map(function(v,i){return '<tr>'+td(i+1,'c')+td(fmtDate(v.d))+td(esc(v.cat)+': '+esc(v.note))+td(v.st==='done'?esc((v.san||[]).map(function(s){return s.name+(s.kind==='money'?' '+Number(s.val).toLocaleString('vi-VN')+' đ':s.kind==='kpi'?' '+s.val+' điểm':'')}).join('; ')||v.act):'Chờ xử lý')+'</tr>'}).join('');
+    var notes=[p.insp?'Lượt kiểm tra đã thực hiện: '+p.insp:'',p.evals?'Tiêu chí đã chấm: '+p.evals:'',p.safety?'Lỗi an toàn quá hạn: '+p.safety:''].filter(Boolean).join(' · ');
+    var n=0,ro=['I','II','III'],h2=function(t){return '<h2>'+ro[n++]+'. '+t+'</h2>'};
+    return '<section>'+sheetHead(R,'PHIẾU ĐÁNH GIÁ KPI CÁ NHÂN','')+
+      '<p class="info">Họ và tên: <b>'+esc(p.name)+'</b><br>Bộ phận: <b>'+esc(GROUPS[p.group])+'</b> · Đơn vị: '+esc(p.unitNames||'–')+' · Số việc: '+p.count+'</p>'+
+      h2('Kết quả KPI')+tbl([['STT','32px'],['Chỉ số'],['Thực tế','110px'],['Mục tiêu','80px'],['Trọng số','70px'],['Trọng số áp dụng','80px'],['Điểm','70px']],kpiRows)+
+      (work?h2('Công việc trong tháng')+tbl([['Đơn vị'],['Được giao','80px'],['Hoàn thành','80px'],['Chưa làm','80px'],['Trễ hạn','80px'],['Không đạt','80px']],work):'')+
+      (vrows?h2('Vi phạm ghi nhận')+tbl([['STT','32px'],['Ngày','80px'],['Nội dung'],['Chế tài','190px']],vrows):'')+
+      (notes?'<p>'+notes+'</p>':'')+
+      signs([['NGƯỜI LẬP',S.user.name],['NGƯỜI ĐƯỢC ĐÁNH GIÁ',p.name],['BAN LÃNH ĐẠO DUYỆT','']])+'</section>';
+  }
+  /* mode: 'u' bảng theo đơn vị (val rỗng = toàn công ty) · 'p' phiếu cá nhân (val = người, hoặc '*' + mã đơn vị) */
+  function pdfDoc(mode,val){
+    var R=ST.res,body='',n=1;
+    if(mode==='u')body=unitSheet(R,val);
+    else{
+      var list=val.charAt(0)==='*'?inUnit(R,val.slice(1)):R.people.filter(function(p){return p.key===val});
+      n=list.length;body=list.map(function(p){return personSheet(R,p)}).join('');
+    }
+    /* mỗi phần nằm trong một khung có đầu/cuối trống lặp lại ở mọi trang, thay cho lề giấy */
+    body=body.replace(/<section>/g,'<section><table class="pg"><thead><tr><td><div></div></td></tr></thead><tfoot><tr><td><div></div></td></tr></tfoot><tbody><tr><td>').replace(/<\/section>/g,'</td></tr></tbody></table></section>');
+    return {n:n,html:'<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>KPI-'+R.month+'</title><style>'+
+      '@page{size:A4 '+(mode==='u'?'landscape':'portrait')+';margin:0}*{box-sizing:border-box}body{font:11pt/1.22 "Times New Roman",Times,serif;color:#000;margin:0;padding:0 11mm}section+section{page-break-before:always}'+
+      '.top{display:flex;justify-content:space-between;text-align:center;font-weight:bold;font-size:10pt}h1{text-align:center;font-size:13.5pt;margin:8px 0 1px}.sub{text-align:center;font-style:italic;margin-bottom:4px}h2{font-size:11.5pt;margin:8px 0 3px}.info{margin:4px 0}p{margin:4px 0}'+
+      'table{width:100%;border-collapse:collapse;font-size:10pt}th,td{border:1px solid #000;padding:2px 4px;vertical-align:middle;text-align:left}th{background:#e8eef6;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact}thead{display:table-header-group}tfoot{display:table-footer-group}tr{page-break-inside:avoid}.c{text-align:center}.r{text-align:right}.nw{white-space:nowrap}'+
+      'table.pg{font-size:inherit}table.pg>*>tr>td{border:0;padding:0}table.pg>tbody>tr{page-break-inside:auto}table.pg>thead div{height:8mm}table.pg>tfoot div{height:7mm}'+
+      '.ky{display:flex;margin-top:10px;text-align:center;page-break-inside:avoid}.ky>div{flex:1}.ky b,.ky i{display:block}.ky i{font-size:10pt}.ky .ten{margin-top:48px;font-weight:bold}</style></head><body>'+body+'</body></html>'};
+  }
+  window.kpiPdfHtml=function(mode,val){return pdfDoc(mode,val).html};
+  window.kpiPdfMenu=function(){
+    var R=ST.res;if(!R||ST.busy||!canEdit())return;
+    var old=document.getElementById('kpiPdf');if(old)old.remove();
+    var units=R.units.filter(function(u){return inUnit(R,u.id).length}),sel='width:100%;padding:9px 10px;border:1px solid var(--border);border-radius:8px;font:inherit;background:#fff';
+    var o=document.createElement('div');o.id='kpiPdf';o.className='no-print';
+    o.style.cssText='position:fixed;inset:0;z-index:9500;background:rgba(15,23,42,.6);display:flex;align-items:center;justify-content:center;padding:12px';
+    o.innerHTML='<div class="card" style="max-width:460px;width:100%;margin:0;max-height:100%;overflow:auto"><div class="card-title">Xuất PDF KPI tháng '+mName(R.month)+'</div>'+
+      '<label style="display:block;margin:6px 0"><input type="radio" name="kpiPm" value="u"'+(ST.person?'':' checked')+'> Bảng tổng hợp theo đơn vị</label>'+
+      '<label style="display:block;margin:6px 0"><input type="radio" name="kpiPm" value="p"'+(ST.person?' checked':'')+'> Phiếu đánh giá cá nhân</label>'+
+      '<label style="display:block;margin:10px 0 4px;font-weight:700" for="kpiPu">Đơn vị</label><select id="kpiPu" style="'+sel+'"><option value="">Tất cả đơn vị</option>'+units.map(function(u){return '<option value="'+esc(u.id)+'">'+esc(u.name)+'</option>'}).join('')+'</select>'+
+      '<div id="kpiPpBox"><label style="display:block;margin:10px 0 4px;font-weight:700" for="kpiPp">Nhân viên</label><select id="kpiPp" style="'+sel+'"></select></div>'+
+      '<div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end"><button type="button" class="btn btn-ghost" id="kpiPc">Đóng</button><button type="button" class="btn btn-pri" id="kpiPgo">Tạo PDF</button></div>'+
+      '<div style="font-size:12px;color:var(--muted);margin-top:10px">Trong hộp thoại in: chọn "Lưu dưới dạng PDF", mục Lề để "Mặc định".</div></div>';
+    document.body.appendChild(o);
+    var mode=function(){return o.querySelector('input[name=kpiPm]:checked').value},u=o.querySelector('#kpiPu'),pp=o.querySelector('#kpiPp');
+    function fill(){
+      var cur=pp.value||ST.person,list=inUnit(R,u.value);
+      pp.innerHTML='<option value="">Tất cả '+list.length+' người (mỗi người một phiếu)</option>'+list.map(function(p){return '<option value="'+esc(p.key)+'">'+esc(p.name)+'</option>'}).join('');
+      pp.value=list.some(function(p){return p.key===cur})?cur:'';
+      o.querySelector('#kpiPpBox').style.display=mode()==='p'?'':'none';
+    }
+    o.addEventListener('change',fill);fill();
+    o.querySelector('#kpiPc').onclick=function(){o.remove()};
+    o.querySelector('#kpiPgo').onclick=async function(){
+      var m=mode(),val=m==='u'?u.value:(pp.value||'*'+u.value);
+      var doc=pdfDoc(m,val);if(!doc.n)return toast('⚠️ Không có nhân viên để in');
+      var w=window.open('','_blank');if(!w)return toast('⚠️ Trình duyệt chặn cửa sổ in — cho phép cửa sổ bật lên rồi thử lại');
+      w.document.write(doc.html);w.document.close();o.remove();
+      if(ST.missing)toast('⚠️ Dữ liệu tháng này chưa tải đủ, kết quả có thể thiếu');
+      setTimeout(function(){try{w.focus();w.print()}catch(e){}},500);
+    };
+  };
   window.kpiExport=async function(){
     var R=ST.res;if(!R||ST.busy)return;
     if(ST.missing&&!await askYes('Dữ liệu tháng này chưa tải đủ, kết quả có thể thiếu. Vẫn xuất file?',{title:'Xuất KPI',yes:'Vẫn xuất'}))return;
@@ -3000,7 +3125,7 @@ function evcToday(){
     sheet('Đã loại trừ',[[head],['Ngày','Đơn vị','Công việc','Nhân viên','Lý do','Người loại trừ','Lúc']]
       .concat(R.excluded.map(function(x){return [fmtDate(x.date),x.unit,x.kind,x.names,x.why,x.by,x.at?fmtDateTime(x.at):'']})),[12,24,48,28,40,18,18]);
     var how=[['Cách tính'],['Điểm chỉ số = tỷ lệ thực tế ÷ mục tiêu, tối đa 100.'],['Tổng điểm = trung bình theo trọng số của Hoàn thành, Đúng hạn, Chất lượng, Điểm đơn vị; cộng/trừ tối đa 10.'],
-      ['Chỉ số chưa có dữ liệu thì trọng số chia cho các chỉ số còn lại. Xếp loại: A ≥ 90, B ≥ 80, C ≥ 65, D < 65; dưới '+MIN_WORK+' việc chưa xếp loại.'],
+      ['Chỉ số chưa có dữ liệu thì trọng số chia cho các chỉ số còn lại. Xếp loại: A ≥ 90, B ≥ 80, C ≥ 65, D < 65; dưới '+R.cfg.minWork+' việc chưa xếp loại. Tài khoản quản trị không chấm KPI.'],
       ['Đúng hạn: buồng phòng theo định mức dọn; tạp vụ xong trong ngày; cơ điện theo giờ kết thúc khung và thời hạn xử lý lỗi; giám sát theo định mức kiểm tra.'],
       ['Chất lượng: đạt ngay lần duyệt đầu và không bị cấp trên trả lại. Lượt và lỗi đã "Loại trừ" không tính.'],
       ['Giám sát: Hoàn thành = tỷ lệ lượt đã gửi được kiểm tra tại đơn vị mình kiểm (tính chung cả tổ). Nếu kiêm dọn phòng hoặc nhận việc trực tiếp thì gộp cả hai theo số lượng.'],
