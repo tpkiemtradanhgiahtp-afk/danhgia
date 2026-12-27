@@ -2569,6 +2569,7 @@ function evcToday(){
     GKEYS.forEach(function(k){var g=c.groups&&c.groups[k];if(g){if(g.w)d.groups[k].w=g.w.slice();if(g.t)d.groups[k].t=g.t.map(function(x){return x.slice()})}});
     d.staffStart=Object.assign({},c.staffStart||{});
     if(c.minWork>=1)d.minWork=c.minWork;
+    d.byUnit=!!c.byUnit;
     return d;
   }
   function getAdj(month,key){var r=rec('kpiadj_'+month+'_'+encKey(key));return (r&&r.kpi)||{pts:0,why:''}}
@@ -2630,10 +2631,31 @@ function evcToday(){
     var sw=0,sv=0;parts.forEach(function(x){if(x[0]!=null){sv+=x[0]*x[1];sw+=x[1]}});
     /* đơn vị chưa có kết quả đánh giá trong tháng và cũng không có kỳ đến hạn thì không chấm */
     var score=sw?Math.max(0,sv/sw-Math.min(10,repeat*2)):null;
-    return {id:u.id,name:u.name,pass:parts[0][0],rem:parts[1][0],cyc:parts[2][0],nEval:evs.length,nFail:fails.length,remOk:remOk,remAll:remAll,cycOk:cycOk,cycAll:cyc,repeat:repeat,score:score};
+    return {id:u.id,name:u.name,pass:parts[0][0],rem:parts[1][0],cyc:parts[2][0],nEval:evs.length,nFail:fails.length,remOk:remOk,remAll:remAll,cycOk:cycOk,cycAll:cyc,repeat:repeat,score:score,
+      why:score!=null?'':(S.criteria||[]).some(function(c){return c.unitId===u.id&&(!c.month||c.month===month)})?'chưa đánh giá trong tháng':'chưa có tiêu chí'};
   }
 
   function isTech(id){var u=id&&(S.users||[]).find(function(x){return x.id===id});return !!(u&&u.role!=='admin'&&acctPerms(u).mt_do)}
+
+  /* mỗi người chỉ thuộc một đơn vị chính; sang đơn vị khác sửa lỗi / hỗ trợ không tính là người của đơn vị đó */
+  function norm(x){return String(x||'').trim().replace(/\s+/g,' ').toLowerCase().normalize('NFC')}
+  function staffUnit(u,units){
+    var ids=(u.unitIds||[]).map(function(i){var x=(S.units||[]).find(function(y){return y.id===i});return (x&&window.dvDest&&dvDest(x))||i});
+    var mine=units.filter(function(x){return ids.indexOf(x.id)>=0});
+    if(mine.length===1)return mine[0].id;
+    var head=units.find(function(x){return norm(x.manager)===norm(u.fullName||u.username)&&(!mine.length||mine.indexOf(x)>=0)});
+    if(head)return head.id;
+    var own=units.filter(function(x){return u.role==='cd_staff'||u.role==='tech'?x.cdUnit:u.role==='tv_staff'?x.tvUnit:false});
+    if(own.length===1)return own[0].id;
+    return mine.length?mine[0].id:'';
+  }
+  function workUnit(p,units){
+    var u=(S.users||[]).find(function(x){return x.id===p.key});
+    if(u&&u.unitIds&&u.unitIds.length===1&&units.some(function(x){return x.id===u.unitIds[0]}))return u.unitIds[0];
+    var own=units.find(function(x){return p.group==='cd'?x.cdUnit:p.group==='tv'?x.tvUnit:false});
+    if(own)return own.id;
+    return Object.keys(p.units).sort(function(a,b){return p.units[b]-p.units[a]})[0]||'';
+  }
 
   /* ---------- tính KPI nhân viên ---------- */
   /* tài khoản quản trị là lãnh đạo: không chấm KPI (gồm cả tài khoản quản trị gốc nằm trong danh sách đơn vị) */
@@ -2821,7 +2843,32 @@ function evcToday(){
       if(p.name==='?'){ghost+=p.count;return false}
       return true;
     });
-    people.sort(function(a,b){return GKEYS.indexOf(a.group)-GKEYS.indexOf(b.group)||(b.total==null?-1:b.total)-(a.total==null?-1:a.total)});
+    people.forEach(function(p){p.home=workUnit(p,units)});
+    /* bổ sung nhân sự của các bộ phận chưa có việc ghi nhận trên phần mềm */
+    var have={},names={};people.forEach(function(p){have[p.key]=1});
+    (S.users||[]).forEach(function(u){
+      names[norm(u.fullName||u.username)]=1;
+      if(have[u.id]||u.active===false||u.role==='admin'||u.role==='manager'||u.role==='viewer'||isBoss(u.id))return;
+      var home=staffUnit(u,units);
+      if(home?!uMap[home]:!!(S.user&&S.user.unitIds))return;
+      people.push(idle(u.id,u.fullName||u.username,u.role,home));
+    });
+    /* bộ phận chưa có ai: hiện người phụ trách ghi ở đơn vị (nếu chưa có tài khoản trùng tên) */
+    units.forEach(function(u){
+      var m=String(u.manager||'').trim();
+      if(!m||names[norm(m)]||people.some(function(p){return p.home===u.id||norm(p.name)===norm(m)}))return;
+      var p=idle('m:'+u.id,m,'',u.id);p.noAcct=true;people.push(p);
+    });
+    function idle(key,name,role,home){
+      var u=uMap[home]||{},g=role==='tv_staff'?'tv':role==='cd_staff'||role==='tech'?'cd':role==='hk_staff'?'hk':role==='hk_super'?'sup':u.cdUnit?'cd':u.tvUnit?'tv':'hk';
+      var gc=cfg.groups[g],tg=gc.t[Math.max(0,Math.min(gc.t.length-1,monthDiff(cfg.staffStart[key]||cfg.start,month)))];
+      var U=uScore[home]!=null?uScore[home]:null,vp=window.vpPenalty?vpPenalty(key,month):0,adj=getAdj(month,key);
+      var base=cfg.byUnit?U:null,total=base==null?null:Math.max(0,Math.min(100,base+(+adj.pts||0)-vp));
+      return {key:key,name:name,role:role,home:home,group:g,work:0,count:0,C:null,T:null,Q:null,U:U,target:tg,base:base,vp:vp,adj:+adj.pts||0,why:adj.why||'',total:total,
+        rank:total==null?'Chưa có việc ghi nhận':rating(r1(total),1,1),byUnit:total!=null,safety:0,insp:0,evals:0,unitNames:u.name||''};
+    }
+    var order=function(p){var i=units.findIndex(function(u){return u.id===p.home});return i<0?units.length:i};
+    people.sort(function(a,b){return order(a)-order(b)||(b.total==null?-1:b.total)-(a.total==null?-1:a.total)||b.count-a.count||a.name.localeCompare(b.name,'vi')});
     var keep={};people.forEach(function(p){keep[p.key]=p});
     detail=detail.filter(function(d){return keep[d.key]}).sort(function(a,b){return a.name.localeCompare(b.name)||a.date.localeCompare(b.date)});
     excluded.sort(function(a,b){return a.date.localeCompare(b.date)});
@@ -2892,33 +2939,34 @@ function evcToday(){
     return '<div class="kpi-flt"><button class="btn btn-ghost btn-sm" onclick="kpiPerson()">← Danh sách</button><b>'+esc(name)+'</b>'+(p?'<span>Tổng điểm '+show(p.total)+' · '+p.count+' việc</span>':'')+'</div>'+
       (rows.length?'<div class="kpi-scroll"><table><thead><tr><th>Ngày</th><th>Đơn vị</th><th>Công việc</th><th>Hoàn thành</th><th>Đúng hạn</th><th>Chất lượng</th><th>Ghi chú</th><th></th></tr></thead><tbody>'+
         rows.map(function(d){return '<tr><td class="kpi-l">'+fmtDate(d.date)+'</td><td>'+esc(d.unit)+'</td><td class="kpi-l">'+esc(d.kind)+'</td><td>'+yn(d.done)+'</td><td>'+yn(d.onTime)+'</td><td>'+yn(d.quality)+'</td><td>'+esc(d.note)+'</td><td>'+exBtn(d.ref,false)+'</td></tr>'}).join('')+
-        '</tbody></table></div>':'<div class="kpi-empty">Không còn việc nào được tính trong tháng này.</div>')+
+        '</tbody></table></div>':'<div class="kpi-empty">Chưa có việc nào được tính trong tháng này.</div>')+
       (p&&p.insp?'<div class="kpi-note">Ngoài ra có '+p.insp+' lượt kiểm tra. Muốn loại trừ lượt kiểm, loại trừ lượt làm tương ứng của người dọn.</div>':'')+
       exTable(ex);
   }
   function staffHtml(R){
     if(ST.person)return personHtml(R);
-    var list=R.people.filter(function(p){return !ST.group||p.group===ST.group});
-    var flt='<div class="kpi-flt"><select onchange="kpiGroup(this.value)"><option value="">Tất cả bộ phận</option>'+GKEYS.map(function(g){return '<option value="'+g+'"'+(ST.group===g?' selected':'')+'>'+GROUPS[g]+'</option>'}).join('')+'</select></div>';
-    if(!list.length)return flt+'<div class="kpi-empty">Tháng này chưa có công việc nào ghi nhận cho nhân viên.</div>'+exTable(R.excluded);
+    var list=R.people.filter(function(p){return !ST.group||homeUnit(p)===ST.group});
+    var flt='<div class="kpi-flt"><select onchange="kpiGroup(this.value)"><option value="">Tất cả bộ phận</option>'+R.units.map(function(u){return '<option value="'+esc(u.id)+'"'+(ST.group===u.id?' selected':'')+'>'+esc(u.name)+'</option>'}).join('')+'</select></div>';
+    if(!list.length)return flt+'<div class="kpi-empty">Bộ phận này chưa có tài khoản nhân viên. Vào Đơn vị &amp; Tài khoản để thêm tài khoản và gán đơn vị.</div>'+exTable(R.excluded);
     return flt+'<div class="kpi-scroll"><table><thead><tr><th>Nhân viên</th><th>Bộ phận</th><th>Số việc</th><th>Hoàn thành</th><th>Đúng hạn</th><th>Chất lượng</th><th>Đơn vị</th><th>Cộng/trừ</th><th>Tổng điểm</th><th>Xếp loại</th></tr></thead><tbody>'+
       list.map(function(p){
         var cell=function(v,i){return '<td>'+show(v,'%')+(v==null?'':'<small>mục tiêu '+p.target[i]+'%</small>')+'</td>'};
-        return '<tr><td class="kpi-l"><button class="kpi-name" data-k="'+esc(p.key)+'" onclick="kpiPerson(this.dataset.k)">'+esc(p.name)+'</button>'+(p.safety?'<small class="kpi-bad">⚠ '+p.safety+' lỗi an toàn quá hạn</small>':'')+'</td><td>'+GROUPS[p.group]+'</td><td>'+p.count+'</td>'+
+        return '<tr><td class="kpi-l"><button class="kpi-name" data-k="'+esc(p.key)+'" onclick="kpiPerson(this.dataset.k)">'+esc(p.name)+'</button>'+(p.safety?'<small class="kpi-bad">⚠ '+p.safety+' lỗi an toàn quá hạn</small>':'')+(p.noAcct?'<small>phụ trách · chưa có tài khoản</small>':'')+'</td><td>'+esc(unitName(R,p))+(p.group==='sup'?'<small>Giám sát</small>':'')+'</td><td>'+p.count+'</td>'+
           cell(p.C,0)+cell(p.T,1)+cell(p.Q,2)+'<td>'+show(p.U)+'</td>'+
           '<td>'+(canEdit()?'<button class="btn btn-ghost btn-sm" data-k="'+esc(p.key)+'" onclick="kpiAdj(this.dataset.k)" title="'+esc(p.why)+'">'+(p.adj>0?'+':'')+p.adj+'</button>':(p.adj||0))+(p.vp?'<small class="kpi-bad">−'+p.vp+' vi phạm</small>':'')+'</td>'+
-          '<td><b>'+show(p.total)+'</b></td><td><span class="kpi-rk kpi-'+(p.rank.length===1?p.rank:'n')+'">'+p.rank+'</span></td></tr>';
-      }).join('')+'</tbody></table></div><div class="kpi-note">Tỷ lệ hiển thị là số thực tế. Tổng điểm đã quy đổi theo mục tiêu của tháng. Dấu "–" là chưa có dữ liệu, trọng số được chia cho các chỉ số còn lại. Dưới '+R.cfg.minWork+' việc thì chưa xếp loại. Tài khoản quản trị không chấm KPI. Bấm tên nhân viên để xem từng việc và loại trừ.'+(R.ghost?' Có '+R.ghost+' việc giao cho tài khoản không còn tồn tại, không tính vào bảng.':'')+'</div>'+exTable(R.excluded);
+          '<td><b>'+show(p.total)+'</b>'+(p.byUnit?'<small>theo điểm đơn vị</small>':'')+'</td><td><span class="kpi-rk kpi-'+(p.rank.length===1?p.rank:'n')+'">'+p.rank+'</span></td></tr>';
+      }).join('')+'</tbody></table></div><div class="kpi-note">Tỷ lệ hiển thị là số thực tế. Tổng điểm đã quy đổi theo mục tiêu của tháng. Dấu "–" là chưa có dữ liệu, trọng số được chia cho các chỉ số còn lại. Dưới '+R.cfg.minWork+' việc thì chưa xếp loại. Tài khoản quản trị không chấm KPI. Người chưa có việc ghi nhận thì '+(R.cfg.byUnit?'được chấm theo điểm đơn vị':'chưa chấm điểm (đổi được ở Cài đặt)')+'. Bấm tên nhân viên để xem từng việc và loại trừ.'+(R.ghost?' Có '+R.ghost+' việc giao cho tài khoản không còn tồn tại, không tính vào bảng.':'')+'</div>'+exTable(R.excluded);
   }
   function unitHtml(R){
     return '<div class="kpi-scroll"><table><thead><tr><th>Đơn vị</th><th>Tiêu chí đạt (50%)</th><th>Khắc phục đúng hạn (30%)</th><th>Đánh giá đúng chu kỳ (20%)</th><th>Lỗi tái phạm</th><th>Điểm đơn vị</th></tr></thead><tbody>'+
-      R.units.map(function(u){return '<tr><td class="kpi-l"><b>'+esc(u.name)+'</b></td><td>'+show(u.pass,'%')+'<small>'+u.nEval+' tiêu chí, '+u.nFail+' lỗi</small></td><td>'+show(u.rem,'%')+(u.remAll?'<small>'+u.remOk+'/'+u.remAll+'</small>':'')+'</td><td>'+show(u.cyc,'%')+(u.cycAll?'<small>'+u.cycOk+'/'+u.cycAll+' kỳ</small>':'<small>chưa đến hạn / chưa đặt chu kỳ</small>')+'</td><td>'+u.repeat+'</td><td><b>'+show(u.score)+'</b></td></tr>'}).join('')+
+      R.units.map(function(u){return '<tr><td class="kpi-l"><b>'+esc(u.name)+'</b></td><td>'+show(u.pass,'%')+'<small>'+u.nEval+' tiêu chí, '+u.nFail+' lỗi</small></td><td>'+show(u.rem,'%')+(u.remAll?'<small>'+u.remOk+'/'+u.remAll+'</small>':'')+'</td><td>'+show(u.cyc,'%')+(u.cycAll?'<small>'+u.cycOk+'/'+u.cycAll+' kỳ</small>':'<small>chưa đến hạn / chưa đặt chu kỳ</small>')+'</td><td>'+u.repeat+'</td><td><b>'+show(u.score)+'</b>'+(u.why?'<small>'+u.why+'</small>':'')+'</td></tr>'}).join('')+
       '</tbody></table></div><div class="kpi-note">Mỗi lỗi tái phạm trừ 2 điểm, tối đa 10 điểm.</div>';
   }
   function cfgHtml(R){
     var c=getCfg(),lbl=['Tháng 1','Tháng 2','Tháng 3','Từ tháng 4'];
     var inp=function(id,v){return '<input type="number" min="0" max="100" id="'+id+'" value="'+v+'">'};
     return '<div class="kpi-flt">Tháng bắt đầu áp dụng: <input type="month" id="kpiStart" value="'+c.start+'"> Số việc tối thiểu để xếp loại: <input type="number" min="1" max="1000" id="kpiMinWork" value="'+c.minWork+'"></div>'+
+      '<label class="kpi-flt"><input type="checkbox" id="kpiByUnit"'+(c.byUnit?' checked':'')+'> Nhân viên chưa có việc ghi nhận trên phần mềm (ví dụ An ninh, Lễ tân, Nhà hàng): chấm theo điểm đơn vị</label>'+
       GKEYS.map(function(g){var x=c.groups[g];
         return '<h4>'+GROUPS[g]+'</h4><div class="kpi-flt">Trọng số: Hoàn thành '+inp('kw_'+g+'_0',x.w[0])+' Đúng hạn '+inp('kw_'+g+'_1',x.w[1])+' Chất lượng '+inp('kw_'+g+'_2',x.w[2])+' Đơn vị '+inp('kw_'+g+'_3',x.w[3])+'</div>'+
           '<div class="kpi-scroll"><table class="kpi-tg"><thead><tr><th>Mục tiêu (%)</th><th>Hoàn thành</th><th>Đúng hạn</th><th>Chất lượng</th></tr></thead><tbody>'+
@@ -2933,6 +2981,7 @@ function evcToday(){
     var num=function(id){var v=parseFloat(document.getElementById(id).value);if(!(v>=0&&v<=100))bad='Mỗi ô phải là số từ 0 đến 100';return v};
     c.start=document.getElementById('kpiStart').value||c.start;
     var mw=Math.round(+document.getElementById('kpiMinWork').value);if(!(mw>=1&&mw<=1000))return toast('⚠️ Số việc tối thiểu phải từ 1 đến 1000');c.minWork=mw;
+    c.byUnit=document.getElementById('kpiByUnit').checked;
     GKEYS.forEach(function(g){
       c.groups[g].w=[0,1,2,3].map(function(i){return num('kw_'+g+'_'+i)});
       c.groups[g].t=c.groups[g].t.map(function(row,i){return row.map(function(v,j){return num('kt_'+g+'_'+i+'_'+j)})});
@@ -2997,14 +3046,8 @@ function evcToday(){
   /* ---------- xuất Excel ---------- */
   /* ---------- PDF: phiếu cá nhân hoặc bảng theo đơn vị, có chữ ký duyệt ---------- */
   function f1(v){return v==null?'–':String(r1(v)).replace('.',',')}
-  /* mỗi người chỉ thuộc một đơn vị chính; sang đơn vị khác sửa lỗi / hỗ trợ không tính là người của đơn vị đó */
-  function homeUnit(p){
-    var u=(S.users||[]).find(function(x){return x.id===p.key}),all=availUnits();
-    if(u&&u.unitIds&&u.unitIds.length===1&&all.some(function(x){return x.id===u.unitIds[0]}))return u.unitIds[0];
-    var own=all.find(function(x){return p.group==='cd'?x.cdUnit:p.group==='tv'?x.tvUnit:false});
-    if(own)return own.id;
-    return Object.keys(p.units).sort(function(a,b){return p.units[b]-p.units[a]})[0]||'';
-  }
+  function homeUnit(p){return p.home||''}
+  function unitName(R,p){var u=R.units.find(function(x){return x.id===homeUnit(p)});return u?u.name:'Chưa gán đơn vị'}
   function inUnit(R,uid){return R.people.filter(function(p){return !uid||homeUnit(p)===uid}).sort(function(a,b){return (b.total==null?-1:b.total)-(a.total==null?-1:a.total)})}
   function sheetHead(R,title,sub){
     var m=R.month.split('-');
@@ -3018,18 +3061,19 @@ function evcToday(){
   }
   function tbl(head,rows){return '<table><thead><tr>'+head.map(function(h){return '<th'+(h[1]?' style="width:'+h[1]+'"':'')+'>'+h[0]+'</th>'}).join('')+'</tr></thead><tbody>'+rows+'</tbody></table>'}
   function td(x,c){return '<td'+(c?' class="'+c+'"':'')+'>'+x+'</td>'}
+  function unitMgr(id){return ((S.units||[]).find(function(x){return x.id===id})||{}).manager||''}
   function unitSheet(R,uid){
     var u=R.units.find(function(x){return x.id===uid}),list=inUnit(R,uid);
-    var rows=list.map(function(p,i){return '<tr>'+td(i+1,'c')+td('<b>'+esc(p.name)+'</b>')+td(esc(GROUPS[p.group]))+td(p.count,'c')+td(f1(p.C),'c')+td(f1(p.T),'c')+td(f1(p.Q),'c')+td(f1(p.U),'c')+
-      td((p.adj>0?'+':'')+f1(p.adj),'c')+td(p.vp?'−'+f1(p.vp):'–','c')+td('<b>'+f1(p.total)+'</b>','c')+td(p.rank.length===1?p.rank:'Chưa đủ'+(p.count<R.cfg.minWork?' ('+p.count+'/'+R.cfg.minWork+')':''),'c nw')+'</tr>'}).join('')||'<tr><td colspan="12" class="c">Không có nhân viên có việc trong tháng</td></tr>';
+    var rows=list.map(function(p,i){return '<tr>'+td(i+1,'c')+td('<b>'+esc(p.name)+'</b>')+td(esc(unitName(R,p))+(p.noAcct?' (phụ trách)':''))+td(p.count,'c')+td(f1(p.C),'c')+td(f1(p.T),'c')+td(f1(p.Q),'c')+td(f1(p.U),'c')+
+      td((p.adj>0?'+':'')+f1(p.adj),'c')+td(p.vp?'−'+f1(p.vp):'–','c')+td('<b>'+f1(p.total)+'</b>','c')+td(p.rank.length===1?p.rank+(p.byUnit?' *':''):!p.count?'Chưa có việc':'Chưa đủ'+(p.count<R.cfg.minWork?' ('+p.count+'/'+R.cfg.minWork+')':''),'c nw')+'</tr>'}).join('')||'<tr><td colspan="12" class="c">Chưa có tài khoản nhân viên gán vào đơn vị này</td></tr>';
     var cnt={A:0,B:0,C:0,D:0},other=0;list.forEach(function(p){if(cnt[p.rank]!=null)cnt[p.rank]++;else other++});
-    var h='<section>'+sheetHead(R,'BẢNG TỔNG HỢP KPI NHÂN VIÊN',u?'Đơn vị: '+esc(u.name):'Toàn công ty');
+    var h='<section>'+sheetHead(R,'BẢNG TỔNG HỢP KPI NHÂN VIÊN',u?'Đơn vị: '+esc(u.name)+(unitMgr(u.id)?' · Phụ trách: '+esc(unitMgr(u.id)):''):'Toàn công ty');
     if(u)h+='<h2>I. Chỉ số đơn vị</h2>'+tbl([['Tiêu chí đạt (%)'],['Số lỗi'],['Khắc phục đúng hạn (%)'],['Đánh giá đúng chu kỳ (%)'],['Lỗi tái phạm'],['Điểm đơn vị']],
       '<tr>'+[f1(u.pass),u.nFail,f1(u.rem),f1(u.cyc),u.repeat,'<b>'+f1(u.score)+'</b>'].map(function(x){return td(x,'c')}).join('')+'</tr>');
     else h+='<h2>I. Chỉ số các đơn vị</h2>'+tbl([['Đơn vị'],['Tiêu chí đạt (%)'],['Số lỗi'],['Khắc phục đúng hạn (%)'],['Đánh giá đúng chu kỳ (%)'],['Lỗi tái phạm'],['Điểm đơn vị']],
       R.units.map(function(x){return '<tr>'+td(esc(x.name))+[f1(x.pass),x.nFail,f1(x.rem),f1(x.cyc),x.repeat,'<b>'+f1(x.score)+'</b>'].map(function(v){return td(v,'c')}).join('')+'</tr>'}).join(''));
     h+='<h2>II. Kết quả nhân viên</h2>'+tbl([['STT','32px'],['Họ và tên'],['Bộ phận'],['Số việc','48px'],['Hoàn thành %','66px'],['Đúng hạn %','62px'],['Chất lượng %','66px'],['Điểm đơn vị','56px'],['Cộng/ trừ','46px'],['Trừ vi phạm','50px'],['Tổng điểm','50px'],['Xếp loại','88px']],rows)+
-      '<p>Tổng số: <b>'+list.length+'</b> người · A: '+cnt.A+' · B: '+cnt.B+' · C: '+cnt.C+' · D: '+cnt.D+' · Chưa xếp loại: '+other+'</p>'+
+      '<p>Tổng số: <b>'+list.length+'</b> người · A: '+cnt.A+' · B: '+cnt.B+' · C: '+cnt.C+' · D: '+cnt.D+' · Chưa xếp loại: '+other+(list.some(function(p){return p.byUnit})?' · (*) chấm theo điểm đơn vị':'')+'</p>'+
       signs([['NGƯỜI LẬP',S.user.name],['TRƯỞNG BỘ PHẬN',''],['BAN LÃNH ĐẠO DUYỆT','']])+'</section>';
     return h;
   }
@@ -3051,7 +3095,7 @@ function evcToday(){
     var notes=[p.insp?'Lượt kiểm tra đã thực hiện: '+p.insp:'',p.evals?'Tiêu chí đã chấm: '+p.evals:'',p.safety?'Lỗi an toàn quá hạn: '+p.safety:''].filter(Boolean).join(' · ');
     var n=0,ro=['I','II','III'],h2=function(t){return '<h2>'+ro[n++]+'. '+t+'</h2>'};
     return '<section>'+sheetHead(R,'PHIẾU ĐÁNH GIÁ KPI CÁ NHÂN','')+
-      '<p class="info">Họ và tên: <b>'+esc(p.name)+'</b><br>Bộ phận: <b>'+esc(GROUPS[p.group])+'</b> · Đơn vị: '+esc(p.unitNames||'–')+' · Số việc: '+p.count+'</p>'+
+      '<p class="info">Họ và tên: <b>'+esc(p.name)+'</b><br>Bộ phận: <b>'+esc(unitName(R,p))+'</b>'+(p.group==='sup'?' (Giám sát)':'')+' · Đơn vị có việc: '+esc(p.count?p.unitNames||'–':'–')+' · Số việc: '+p.count+'</p>'+
       h2('Kết quả KPI')+tbl([['STT','32px'],['Chỉ số'],['Thực tế','110px'],['Mục tiêu','80px'],['Trọng số','70px'],['Trọng số áp dụng','80px'],['Điểm','70px']],kpiRows)+
       (work?h2('Công việc trong tháng')+tbl([['Đơn vị'],['Được giao','80px'],['Hoàn thành','80px'],['Chưa làm','80px'],['Trễ hạn','80px'],['Không đạt','80px']],work):'')+
       (vrows?h2('Vi phạm ghi nhận')+tbl([['STT','32px'],['Ngày','80px'],['Nội dung'],['Chế tài','190px']],vrows):'')+
@@ -3079,7 +3123,7 @@ function evcToday(){
   window.kpiPdfMenu=function(){
     var R=ST.res;if(!R||ST.busy||!canEdit())return;
     var old=document.getElementById('kpiPdf');if(old)old.remove();
-    var units=R.units.filter(function(u){return inUnit(R,u.id).length}),sel='width:100%;padding:9px 10px;border:1px solid var(--border);border-radius:8px;font:inherit;background:#fff';
+    var units=R.units,sel='width:100%;padding:9px 10px;border:1px solid var(--border);border-radius:8px;font:inherit;background:#fff';
     var o=document.createElement('div');o.id='kpiPdf';o.className='no-print';
     o.style.cssText='position:fixed;inset:0;z-index:9500;background:rgba(15,23,42,.6);display:flex;align-items:center;justify-content:center;padding:12px';
     o.innerHTML='<div class="card" style="max-width:460px;width:100%;margin:0;max-height:100%;overflow:auto"><div class="card-title">Xuất PDF KPI tháng '+mName(R.month)+'</div>'+
