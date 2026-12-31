@@ -3058,7 +3058,7 @@ function evcToday(){
   function signs(roles){
     var d=new Date(nowMs()),p=function(n){return String(n).padStart(2,'0')};
     return '<div class="ky">'+roles.map(function(x,i){var last=i===roles.length-1;
-      return '<div><i>'+(last?'Ngày '+p(d.getDate())+' tháng '+p(d.getMonth()+1)+' năm '+d.getFullYear():'&nbsp;')+'</i><b>'+x[0]+'</b><i>(Ký, ghi rõ họ tên'+(last?', đóng dấu':'')+')</i><div class="ten">'+esc(x[1]||'')+'</div></div>'}).join('')+'</div>';
+      return '<div'+(last?' data-lead':'')+'><i>'+(last?'Ngày '+p(d.getDate())+' tháng '+p(d.getMonth()+1)+' năm '+d.getFullYear():'&nbsp;')+'</i><b>'+x[0]+'</b><i>(Ký, ghi rõ họ tên'+(last?', đóng dấu':'')+')</i><div class="ten">'+esc(x[1]||'')+'</div></div>'}).join('')+'</div>';
   }
   function tbl(head,rows){return '<table><thead><tr>'+head.map(function(h){return '<th'+(h[1]?' style="width:'+h[1]+'"':'')+'>'+h[0]+'</th>'}).join('')+'</tr></thead><tbody>'+rows+'</tbody></table>'}
   function td(x,c){return '<td'+(c?' class="'+c+'"':'')+'>'+x+'</td>'}
@@ -3150,7 +3150,7 @@ function evcToday(){
       var w=window.open('','_blank');if(!w)return toast('⚠️ Trình duyệt chặn cửa sổ in — cho phép cửa sổ bật lên rồi thử lại');
       w.document.write(doc.html);w.document.close();o.remove();
       if(ST.missing)toast('⚠️ Dữ liệu tháng này chưa tải đủ, kết quả có thể thiếu');
-      setTimeout(function(){try{w.focus();w.print()}catch(e){}},500);
+      window.sigDocPrint?sigDocPrint(w):setTimeout(function(){try{w.focus();w.print()}catch(e){}},500);
     };
   };
   window.kpiExport=async function(){
@@ -3626,6 +3626,163 @@ function evcToday(){
   function who(v){return v.whoName||'Chưa xác định người'}
   function badge(t,c,bg){return '<span style="display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:700;color:'+c+';background:'+(bg||'#f1f5f9')+'">'+t+'</span>'}
 
+  /* ---- tái phạm: cùng một lỗi trong 3 tháng (tháng của phiếu và 2 tháng trước) ---- */
+  var REP_M=3;
+  function norm(x){return String(x||'').trim().replace(/\s+/g,' ').toLowerCase().normalize('NFC')}
+  function errKey(v){return v.critName?'c:'+norm(v.critName):'l:'+norm(v.cat)}
+  function errName(v){return v.critName||v.cat}
+  function manKey(v){return v.who?'id:'+v.who:v.whoName?'n:'+norm(v.whoName)+'|'+v.unitId:''}
+  function firstMonth(month){var m=month;for(var i=1;i<REP_M;i++)m=prevMonthOf(m);return m}
+  function concluded(v){return v.st==='done'&&v.act!==NOVP}
+  /* v: phiếu đã lưu hoặc phiếu đang nhập (chưa có id/at). Chỉ đếm các phiếu ghi TRƯỚC nó. */
+  function repeatOf(v){
+    var month=String(v.d).slice(0,7),from=firstMonth(month),k=errKey(v),who=manKey(v),out={me:[],unit:[],wait:0};
+    recs().forEach(function(x){
+      if(x.id===v.id||errKey(x)!==k)return;
+      var m=String(x.d).slice(0,7);if(m<from||m>month)return;
+      if(v.at&&(x.at>v.at||(x.at===v.at&&x.id>v.id)))return;
+      var mine=!!who&&manKey(x)===who,same=x.unitId===v.unitId;
+      if(!mine&&!same)return;
+      if(x.st==='new'){out.wait++;return}
+      if(!concluded(x))return;
+      if(mine)out.me.push(x);
+      if(same)out.unit.push(x);
+    });
+    var desc=function(a,b){return b.at.localeCompare(a.at)};out.me.sort(desc);out.unit.sort(desc);
+    return out;
+  }
+  function repeatTags(v){
+    if(!counted(v))return [];
+    var r=repeatOf(v),t=[];
+    if(r.me.length)t.push('Tái phạm lần '+(r.me.length+1));
+    if(r.unit.length>r.me.filter(function(x){return x.unitId===v.unitId}).length)t.push('Bộ phận lặp lại lần '+(r.unit.length+1));
+    return t;
+  }
+  window.vpRepeatOf=repeatOf;window.vpRepeatTags=repeatTags;
+  function repeatHtml(v,withWait){
+    var r=repeatOf(v);if(!r.me.length&&!r.unit.length&&!(withWait&&r.wait))return '';
+    var line=function(x){
+      var san=(x.san||[]).map(sanText).join('; ')||x.act;
+      return '<div style="margin-top:4px">• '+when(x.at)+(mayView(x)?' · '+esc(who(x)):'')+' · '+SEV[x.sev][0]+(canMng()?' · chế tài: '+esc(san):'')+(mayView(x)?' <button type="button" class="btn btn-ghost btn-sm" data-id="'+esc(x.id)+'" onclick="vpOpen(this.dataset.id)">Xem</button>':'')+'</div>';
+    };
+    var h='';
+    if(r.me.length)h+='<b>⚠️ Tái phạm lần '+(r.me.length+1)+'</b> — cùng người, cùng lỗi trong '+REP_M+' tháng'+r.me.map(line).join('');
+    var others=r.unit.filter(function(x){return r.me.indexOf(x)<0});
+    if(others.length)h+='<div style="margin-top:'+(r.me.length?8:0)+'px"><b>⚠️ Bộ phận lặp lại lỗi này lần '+(r.unit.length+1)+'</b>'+(r.me.length?' (các lần khác)':'')+others.map(line).join('')+'</div>';
+    if(withWait&&r.wait)h+='<div style="margin-top:6px">Còn '+r.wait+' phiếu cùng lỗi đang chờ xử lý, chưa tính vào số lần.</div>';
+    return h?'<div class="vp-rep" style="margin:10px 0;padding:9px 11px;border-radius:8px;background:#fef3c7;border:1px solid #f59e0b;color:#713f12;font-size:13px">'+h+'</div>':'';
+  }
+  /* cảnh báo ngay khi đang ghi nhận */
+  function liveRepeat(){
+    var box=document.getElementById('vpRepeat');if(!box)return;
+    var g=function(id){var e=document.getElementById(id);return e?e.value.trim():''};
+    var uid=g('vpUnit'),crit=g('vpCrit'),cat=g('vpCat');
+    if(!uid||!crit||(crit==='-'&&!cat)){box.innerHTML='';return}
+    var wid=g('vpWho'),p=people().find(function(x){return x.id===wid});
+    box.innerHTML=repeatHtml({id:'',d:localToday(),unitId:uid,who:wid,whoName:p?(p.fullName||p.username):g('vpWhoTxt'),cat:cat,
+      critName:crit==='-'?'':((critOf(uid).find(function(c){return c.id===crit})||{}).name||''),st:'new'},true);
+  }
+
+  /* ---- gợi ý giải pháp cải thiện cho lãnh đạo (tính theo quy tắc từ phiếu vi phạm) ---- */
+  var FIX={
+    'Đồng phục, tác phong':'Niêm yết ảnh mẫu trang phục chuẩn; trưởng ca kiểm tra tác phong đầu ca; rà lại việc cấp đủ đồng phục.',
+    'Giờ giấc, bỏ vị trí trực':'Rà lại lịch ca và người trực thay khi nghỉ giữa ca; bàn giao ca có ký nhận; kiểm tra ngẫu nhiên đúng khung giờ hay xảy ra.',
+    'Vệ sinh':'Dùng phiếu kiểm vệ sinh theo khu vực, có ảnh trước và sau; hướng dẫn lại cách làm; kiểm tra đủ dụng cụ, hoá chất.',
+    'An toàn, PCCC':'Dừng ngay thao tác không an toàn; huấn luyện lại an toàn, PCCC; kiểm tra trang bị bảo hộ và thiết bị; chỉ định người chịu trách nhiệm kiểm tra hằng ngày.',
+    'An ninh':'Rà lại quy trình tuần tra, kiểm soát ra vào; ghi sổ trực có giờ; bổ sung điểm kiểm tra ở vị trí đã xảy ra lỗi.',
+    'Thái độ phục vụ':'Trao đổi riêng, nghe nguyên nhân; huấn luyện tình huống giao tiếp; theo dõi phản hồi của khách.',
+    'Tài sản, thiết bị':'Gắn trách nhiệm theo ca và khu vực; kiểm kê, bàn giao thiết bị; lập lịch bảo dưỡng.',
+    'Sai quy trình':'Rà xem quy trình có khó thực hiện không; làm bản hướng dẫn một trang đặt tại nơi làm việc; huấn luyện lại và kiểm tra thực hành.',
+    'Khác':'Trưởng bộ phận phân tích nguyên nhân cụ thể và đề ra cách khắc phục.'
+  };
+  function shift(at){var h=new Date(at).getHours();return h>=6&&h<14?'ca sáng (6h–14h)':h>=14&&h<22?'ca chiều (14h–22h)':'ca đêm (22h–6h)'}
+  function day(at){var d=new Date(at);return two(d.getDate())+'/'+two(d.getMonth()+1)}
+  function analyse(month){
+    var from=firstMonth(month),inWin=recs().filter(function(v){var m=String(v.d).slice(0,7);return m>=from&&m<=month});
+    var done=inWin.filter(concluded).sort(function(a,b){return a.at.localeCompare(b.at)}),out=[];
+    var group=function(list,key){var m={};list.forEach(function(v){var k=key(v);if(k)(m[k]=m[k]||[]).push(v)});return Object.keys(m).map(function(k){return m[k]})};
+    var mgr=function(uid){return ((S.units||[]).find(function(u){return u.id===uid})||{}).manager||'Trưởng bộ phận'};
+    var dates=function(l){return l.map(function(v){return day(v.at)}).join(', ')};
+    var fix=function(v){return FIX[v.cat]||FIX['Khác']};
+    var severe=function(l){return l.some(function(v){return v.sev==='nang'})};
+    /* 1. cá nhân tái phạm */
+    group(done,function(v){var k=manKey(v);return k&&k+'|'+errKey(v)}).forEach(function(l){
+      if(l.length<2)return;var v=l[l.length-1],n=l.length;
+      out.push({p:n>=3||severe(l)?1:2,unit:v.unitName,title:who(v)+' tái phạm '+n+' lần: '+errName(v),why:'Các ngày '+dates(l)+'.',
+        acts:(n>=3?['Lập biên bản làm việc và kế hoạch cải thiện 30 ngày có mốc kiểm tra.','Xem xét đổi vị trí hoặc phân công người kèm; áp dụng chế tài theo quy định.']
+          :['Trưởng bộ phận trao đổi trực tiếp để tìm nguyên nhân (chưa nắm quy trình, thiếu dụng cụ, quá tải…).','Hướng dẫn lại và kèm cặp 2 tuần, sau đó kiểm tra đột xuất lại.']).concat([fix(v)]),
+        owner:mgr(v.unitId),due:n>=3?'7 ngày':'14 ngày'});
+    });
+    /* 2. lỗi có tính hệ thống: nhiều người trong một bộ phận, hoặc lặp từ 3 lần */
+    group(done,function(v){return v.unitId+'|'+errKey(v)}).forEach(function(l){
+      var v=l[l.length-1],men={},anon=0;l.forEach(function(x){var k=manKey(x);if(k)men[k]=1;else anon++});
+      var nm=Object.keys(men).length;
+      if(l.length<2||!(nm>=2||anon>=2||(l.length>=3&&!nm)))return;
+      out.push({p:l.length>=3||severe(l)?1:2,unit:v.unitName,title:'Lỗi lặp trong bộ phận '+l.length+' lần: '+errName(v),
+        why:(nm>=2?nm+' người cùng mắc':'Phần lớn chưa xác định người')+', các ngày '+dates(l)+'. Nguyên nhân có thể ở quy trình, hướng dẫn hoặc giám sát hơn là ở từng người.',
+        acts:[fix(v),'Phổ biến lại cho cả bộ phận trong họp đầu ca, có ký xác nhận.','Đưa nội dung này vào tiêu chí đánh giá hoặc danh mục kiểm tra hằng ngày.'],owner:mgr(v.unitId),due:'14 ngày'});
+    });
+    /* 3. tập trung theo ca */
+    group(done,function(v){return v.unitId}).forEach(function(l){
+      if(l.length<4)return;
+      var top=group(l,function(v){return shift(v.at)}).sort(function(a,b){return b.length-a.length})[0];
+      if(top.length/l.length<0.7)return;
+      out.push({p:2,unit:l[0].unitName,title:'Vi phạm tập trung vào '+shift(top[0].at),why:top.length+'/'+l.length+' phiếu. Lưu ý: số liệu phụ thuộc cả vào giờ đoàn kiểm tra hay đi.',
+        acts:['Bố trí người giám sát trong ca này.','Kiểm tra thêm ở ca khác để so sánh trước khi kết luận.'],owner:mgr(l[0].unitId),due:'30 ngày'});
+    });
+    /* 4. xu hướng tháng này so tháng trước */
+    var prev=prevMonthOf(month);
+    group(inWin.filter(counted),function(v){return v.unitId}).forEach(function(l){
+      var a=l.filter(function(v){return String(v.d).slice(0,7)===month}).length,b=l.filter(function(v){return String(v.d).slice(0,7)===prev}).length;
+      if(a>=3&&a>b)out.push({p:2,unit:l[0].unitName,title:'Số vi phạm đang tăng',why:'Tháng này '+a+' phiếu, tháng trước '+b+' phiếu.',
+        acts:['Họp bộ phận xem nguyên nhân (thiếu người, người mới, thay đổi ca…).','Tăng kiểm tra trong 2 tuần tới.'],owner:mgr(l[0].unitId),due:'14 ngày'});
+    });
+    /* 5. phiếu tồn lâu */
+    var late=inWin.filter(function(v){return v.st==='new'&&nowMs()-new Date(v.at).getTime()>7*864e5});
+    if(late.length)out.push({p:1,unit:'Chung',title:late.length+' phiếu chờ kết luận quá 7 ngày',why:'Xử lý chậm làm giảm tác dụng nhắc nhở và chưa được tính tái phạm.',
+      acts:['Kết luận hoặc huỷ (ghi lý do) các phiếu tồn.','Quy định thời hạn kết luận, ví dụ trong 3 ngày.'],owner:'Người phụ trách vi phạm',due:'3 ngày'});
+    /* 6. bộ phận chưa được kiểm tra */
+    var seen={};inWin.forEach(function(v){seen[v.unitId]=1});
+    var none=units().filter(function(u){return !seen[u.id]}).map(function(u){return u.name});
+    if(none.length)out.push({p:3,unit:'Chung',title:'Chưa có phiếu kiểm tra đột xuất: '+none.join(', '),why:'Không có phiếu không có nghĩa là không có lỗi.',
+      acts:['Lên lịch kiểm tra đột xuất các bộ phận này, mỗi tuần ít nhất 1 lần.'],owner:'Ban Lãnh đạo',due:'Trong tháng'});
+    out.sort(function(a,b){return a.p-b.p});
+    return {from:from,month:month,total:inWin.filter(counted).length,done:done.length,list:out};
+  }
+  window.vpAnalyse=analyse;
+  var PRI={1:['Ưu tiên cao','#b91c1c','#fee2e2'],2:['Nên làm','#c2410c','#ffedd5'],3:['Theo dõi','#475569','#f1f5f9']};
+  function mLbl(m){return m.slice(5)+'/'+m.slice(0,4)}
+  window.vpTips=function(){
+    if(!canMng())return toast('🔒 Chỉ người quản lý vi phạm mới xem được');
+    var a=analyse(S.month);
+    var o=overlay('vpTipsBox','💡 Gợi ý cải thiện',
+      '<div style="font-size:13px;color:var(--muted)">Từ tháng '+mLbl(a.from)+' đến '+mLbl(a.month)+': '+a.total+' phiếu, trong đó '+a.done+' đã kết luận. Gợi ý được lập theo quy tắc từ số liệu, lãnh đạo cân nhắc trước khi áp dụng.</div>'+
+      (a.list.length?a.list.map(function(t){return '<div class="vp-tip" style="border-top:1px solid var(--border);padding:10px 0"><div>'+badge(PRI[t.p][0],PRI[t.p][1],PRI[t.p][2])+' <b>'+esc(t.unit)+'</b></div><div style="font-weight:700;margin-top:4px">'+esc(t.title)+'</div><div style="color:var(--muted);font-size:13px">'+esc(t.why)+'</div><ul style="margin:6px 0 4px;padding-left:18px">'+t.acts.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul><div style="font-size:13px">Phụ trách: <b>'+esc(t.owner)+'</b> · Thời hạn gợi ý: '+esc(t.due)+'</div></div>'}).join('')
+        :'<div style="margin-top:12px">Chưa có vấn đề nào đủ để gợi ý trong giai đoạn này.</div>')+
+      (a.list.length?'<button type="button" class="btn btn-pri" style="width:100%;margin-top:8px" onclick="vpTipsPdf()">🖨️ Xuất PDF trình lãnh đạo</button>':''));
+    o.querySelector('.card').style.maxWidth='720px';
+  };
+  function tipsDoc(month){
+    var a=analyse(month),n=new Date(nowMs());
+    return '<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>Giai-phap-'+month+'</title><style>'+
+      '@page{size:A4 landscape;margin:12mm}*{box-sizing:border-box}body{font:11.5pt/1.35 "Times New Roman",Times,serif;color:#000;margin:0;padding:8px}'+
+      '.top{display:flex;justify-content:space-between;text-align:center;font-weight:bold;font-size:11pt}h1{text-align:center;font-size:15pt;margin:14px 0 2px}.sub{text-align:center;font-style:italic;margin-bottom:10px}'+
+      'table{width:100%;border-collapse:collapse;font-size:10.5pt}th,td{border:1px solid #000;padding:4px 6px;vertical-align:top;text-align:left}th{background:#e8eef6;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact}thead{display:table-header-group}tr{page-break-inside:avoid}ul{margin:0;padding-left:15px}.c{text-align:center}'+
+      '.ky{display:flex;margin-top:12px;text-align:center;page-break-inside:avoid}.ky>div{flex:1}.ky b,.ky i{display:block}.ky i{font-size:10.5pt}.ky .ten{margin-top:56px;font-weight:bold}</style></head><body>'+
+      '<div class="top"><div>TẬP ĐOÀN HƯNG THỊNH<br>——————</div><div>CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM<br>Độc lập - Tự do - Hạnh phúc<br>——————</div></div>'+
+      '<h1>ĐỀ XUẤT GIẢI PHÁP CẢI THIỆN SAU KIỂM TRA ĐỘT XUẤT</h1><div class="sub">Số liệu từ tháng '+mLbl(a.from)+' đến tháng '+mLbl(a.month)+' · '+a.total+' phiếu, '+a.done+' đã kết luận</div>'+
+      '<table><thead><tr><th style="width:32px">STT</th><th style="width:82px">Mức ưu tiên</th><th style="width:190px">Vấn đề</th><th>Giải pháp đề xuất</th><th style="width:105px">Phụ trách / Thời hạn</th><th style="width:130px">Ý kiến chỉ đạo</th></tr></thead><tbody>'+
+      a.list.map(function(t,i){return '<tr><td class="c">'+(i+1)+'</td><td class="c">'+PRI[t.p][0]+'</td><td><b>'+esc(t.unit)+'</b><br>'+esc(t.title)+'<br><i>'+esc(t.why)+'</i></td><td><ul>'+t.acts.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul></td><td>'+esc(t.owner)+'<br>'+esc(t.due)+'</td><td></td></tr>'}).join('')+
+      '</tbody></table><div class="ky"><div><i>&nbsp;</i><b>NGƯỜI LẬP</b><i>(Ký, ghi rõ họ tên)</i><div class="ten">'+esc(S.user.name)+'</div></div><div data-lead><i>Ngày '+two(n.getDate())+' tháng '+two(n.getMonth()+1)+' năm '+n.getFullYear()+'</i><b>BAN LÃNH ĐẠO DUYỆT</b><i>(Ký, ghi rõ họ tên, đóng dấu)</i></div></div></body></html>';
+  }
+  window.vpTipsHtml=tipsDoc;
+  window.vpTipsPdf=function(){
+    if(!canMng())return;
+    var w=window.open('','_blank');if(!w)return toast('⚠️ Trình duyệt chặn cửa sổ in — cho phép cửa sổ bật lên rồi thử lại');
+    w.document.write(tipsDoc(S.month));w.document.close();
+    window.sigDocPrint?sigDocPrint(w):setTimeout(function(){try{w.focus();w.print()}catch(e){}},500);
+  };
+
   /* ---- lập phiếu ---- */
   var F=null;
   function overlay(id,title,body){
@@ -3650,6 +3807,7 @@ function evcToday(){
       '<label style="'+lab+'" for="vpCrit">Tiêu chí đánh giá liên quan *</label><select id="vpCrit" style="'+inp+'"><option value="">— Chọn bộ phận trước —</option></select>'+
       '<label style="'+lab+'">Mức độ *</label><div style="display:flex;gap:14px;flex-wrap:wrap">'+Object.keys(SEV).map(function(k){return '<label><input type="radio" name="vpSev" value="'+k+'"> '+SEV[k][0]+'</label>'}).join('')+'</div>'+
       '<label style="'+lab+'" for="vpNote">Mô tả lỗi *</label><textarea id="vpNote" rows="3" style="'+inp+'" placeholder="Ghi rõ sự việc đang diễn ra" maxlength="600"></textarea>'+
+      '<div id="vpRepeat" role="status"></div>'+
       '<div style="'+lab+'">'+(canMng()?'Chế tài áp dụng':'Đề xuất chế tài')+'</div><div id="vpSanNew">'+sanRows(sanList(),{})+'</div>'+
       (S.user.isAdmin?'<div style="display:flex;gap:8px;flex-wrap:wrap;margin:6px 0"><button type="button" class="btn btn-ghost btn-sm" onclick="vpSanAdd()">+ Thêm chế tài</button><button type="button" class="btn btn-ghost btn-sm" onclick="vpSanEdit()">Sửa / xoá danh sách</button></div><div id="vpSanEdit"></div>':'')+
       '<div style="font-size:12px;color:var(--muted)">'+(canMng()?'Đã chọn chế tài thì phiếu được kết luận ngay. Để trống thì phiếu chờ xử lý.':'Người có quyền kết luận sẽ duyệt đề xuất này.')+' Trừ KPI chỉ tính khi chọn người vi phạm trong danh sách.</div>'+
@@ -3657,7 +3815,8 @@ function evcToday(){
       '<label class="btn btn-ghost btn-sm" style="cursor:pointer">📷 Chụp / thêm ảnh<input type="file" accept="image/*" capture="environment" multiple style="display:none" onchange="vpFiles(this)"></label>'+
       '<div style="font-size:12px;color:var(--muted);margin-top:10px">Phiếu lưu theo giờ máy chủ tại lúc bấm Lưu. Lưu xong không sửa hoặc xoá được.</div>'+
       '<button type="button" id="vpSaveBtn" class="btn btn-pri" style="width:100%;margin-top:10px" onclick="vpSave()">Lưu phiếu</button>');
-    document.getElementById('vpUnit').onchange=function(){fillCrit(this.value)};
+    document.getElementById('vpUnit').onchange=function(){fillCrit(this.value);liveRepeat()};
+    ['vpWho','vpWhoTxt','vpCat','vpCrit'].forEach(function(i){var e=document.getElementById(i);e.addEventListener('change',liveRepeat);if(i==='vpWhoTxt')e.addEventListener('input',liveRepeat)});
     if(S._curTab==='unit'&&us.some(function(u){return u.id===cur})){document.getElementById('vpUnit').value=cur;fillCrit(cur)}
   };
   /* tiêu chí của bộ phận trong tháng này; chưa có thì lấy tháng gần nhất */
@@ -3672,7 +3831,7 @@ function evcToday(){
       if(!el.isConnected||(document.getElementById('vpUnit')||{}).value!==uid)return;
       var cur=el.value,list=critOf(uid);
       el.innerHTML='<option value="">— Chọn tiêu chí —</option>'+list.map(function(c){return '<option value="'+esc(c.id)+'">'+esc((c.group?c.group+' · ':'')+c.name)+'</option>'}).join('')+'<option value="-">Ngoài bộ tiêu chí</option>';
-      el.value=cur;
+      el.value=cur;liveRepeat();
     };
     el.value='';draw();
     if(uid){var w=needPart(partPath(localToday().slice(0,7),uid,'criteria'));if(w&&w.then)w.then(function(){setTimeout(draw,100)})}
@@ -3749,6 +3908,7 @@ function evcToday(){
       row('Đề xuất chế tài',v.st==='new'?esc((v.prop||[]).map(sanText).join('; ')):'')+
       row('Kết luận trước',(v.hist||[]).map(function(h){return '<small>'+esc(h.act)+' · '+esc(h.by||'')+' · '+when(h.at)+'</small>'}).join('<br>'))+
       row('Lý do huỷ',v.st==='cancel'?esc(v.actNote)+'<br><small>'+esc(v.actBy||'')+' · '+when(v.actAt)+'</small>':'')+'</table>'+
+      (counted(v)?repeatHtml(v,false):'')+
       '<div id="vpPics" style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">Đang tải ảnh…</div>'+
       (mng?decideHtml(v):'')+
       '<button class="btn btn-ghost btn-sm" style="margin-top:10px" onclick="vpPrint(\''+v.id+'\')">🖨️ In biên bản</button>');
@@ -3803,10 +3963,10 @@ function evcToday(){
     var w=window.open('','_blank');if(!w)return toast('⚠️ Trình duyệt chặn cửa sổ in — cho phép cửa sổ bật lên rồi thử lại');
     var list=await chkLoadPhotos(v.id)||[];
     var r=function(k,x){return '<tr><th>'+k+'</th><td>'+(esc(x||'—')).replace(/\n/g,'<br>')+'</td></tr>'};
-    w.document.write('<!doctype html><meta charset="utf-8"><title>Bien ban '+esc(v.id)+'</title><style>body{font:14px/1.45 Arial,sans-serif;margin:24px}h2{text-align:center;margin:0 0 14px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #999;padding:6px 8px;text-align:left;vertical-align:top}th{width:150px}img{max-width:48%;margin:8px 1% 0 0;page-break-inside:avoid}.ky{display:flex;margin-top:28px;text-align:center}.ky div{flex:1;height:110px;font-weight:bold}</style>'+
-      '<h2>BIÊN BẢN GHI NHẬN VI PHẠM</h2><table>'+r('Mã phiếu',v.id)+r('Thời điểm ghi nhận',when(v.at))+r('Bộ phận',v.unitName)+r('Vị trí',v.area)+r('Người vi phạm',who(v))+r('Loại lỗi',v.cat)+r('Tiêu chí đánh giá',v.critName||'Ngoài bộ tiêu chí')+r('Mức độ',SEV[v.sev][0])+r('Mô tả',v.note)+r('Người ghi nhận',v.by)+r('Trạng thái',STT[v.st][0])+r('Kết luận',v.st==='done'?((v.san||[]).map(sanText).join('; ')||v.act)+(v.actNote?' — '+v.actNote:''):v.st==='cancel'?'Huỷ: '+v.actNote:'')+'</table><div>'+
-      list.map(function(p){return '<img src="'+esc(p)+'">'}).join('')+'</div><div class="ky"><div>Người lập<br><small>(Ký, ghi rõ họ tên)</small></div><div>Người vi phạm<br><small>(Ký, ghi rõ họ tên)</small></div><div>Ban Lãnh đạo duyệt<br><small>(Ký, ghi rõ họ tên)</small></div></div>');
-    w.document.close();setTimeout(function(){try{w.print()}catch(e){}},600);
+    w.document.write('<!doctype html><meta charset="utf-8"><title>Bien ban '+esc(v.id)+'</title><style>body{font:14px/1.45 Arial,sans-serif;margin:24px}h2{text-align:center;margin:0 0 14px}table{width:100%;border-collapse:collapse}th,td{border:1px solid #999;padding:6px 8px;text-align:left;vertical-align:top}th{width:150px}img{max-width:48%;margin:8px 1% 0 0;page-break-inside:avoid}.ky{display:flex;margin-top:28px;text-align:center}.ky>div{flex:1;min-height:110px;font-weight:bold}</style>'+
+      '<h2>BIÊN BẢN GHI NHẬN VI PHẠM</h2><table>'+r('Mã phiếu',v.id)+r('Thời điểm ghi nhận',when(v.at))+r('Bộ phận',v.unitName)+r('Vị trí',v.area)+r('Người vi phạm',who(v))+r('Loại lỗi',v.cat)+r('Tiêu chí đánh giá',v.critName||'Ngoài bộ tiêu chí')+r('Mức độ',SEV[v.sev][0])+r('Mô tả',v.note)+(repeatTags(v).length?r('Lặp lại (trong 3 tháng)',repeatTags(v).join(' · ')):'')+r('Người ghi nhận',v.by)+r('Trạng thái',STT[v.st][0])+r('Kết luận',v.st==='done'?((v.san||[]).map(sanText).join('; ')||v.act)+(v.actNote?' — '+v.actNote:''):v.st==='cancel'?'Huỷ: '+v.actNote:'')+'</table><div>'+
+      list.map(function(p){return '<img src="'+esc(p)+'">'}).join('')+'</div><div class="ky"><div>Người lập<br><small>(Ký, ghi rõ họ tên)</small></div><div>Người vi phạm<br><small>(Ký, ghi rõ họ tên)</small></div><div data-lead>Ban Lãnh đạo duyệt<br><small>(Ký, ghi rõ họ tên)</small></div></div>');
+    w.document.close();window.sigDocPrint?sigDocPrint(w,600):setTimeout(function(){try{w.print()}catch(e){}},600);
   };
 
   /* ---- PDF: bảng chế tài tháng, in bằng trình duyệt rồi "Lưu dưới dạng PDF" ---- */
@@ -3815,7 +3975,7 @@ function evcToday(){
     var rows=mine.filter(function(v){return v.st==='done'}).sort(function(a,b){return String(a.unitName).localeCompare(b.unitName,'vi')||String(who(a)).localeCompare(who(b),'vi')||a.at.localeCompare(b.at)});
     var wait=mine.length-rows.length,P=[],idx={};
     rows.forEach(function(v){
-      var k=(v.who||who(v))+'|'+v.unitId,o=idx[k];
+      var k=(v.who||norm(who(v)))+'|'+v.unitId,o=idx[k];
       if(!o){o=idx[k]={name:who(v),unit:v.unitName,n:0,san:{},money:0,kpi:0};P.push(o)}
       o.n++;o.money+=sanSum(v,'money');o.kpi+=sanSum(v,'kpi');
       (v.san||[]).forEach(function(s){o.san[s.name]=(o.san[s.name]||0)+1});
@@ -3826,14 +3986,14 @@ function evcToday(){
     var sumRows=P.map(function(o,i){return '<tr>'+td(i+1,'c')+td('<b>'+esc(o.name)+'</b>')+td(esc(o.unit))+td(o.n,'c')+
       td(Object.keys(o.san).map(function(k){return esc(k)+(o.san[k]>1?' ×'+o.san[k]:'')}).join('; '))+td(o.money?money(o.money):'–','r')+td(o.kpi||'–','c')+td('')+'</tr>'}).join('');
     var det=rows.map(function(v,i){return '<tr>'+td(i+1,'c')+td(when(v.at))+td(esc(who(v))+'<br><small>'+esc(v.unitName)+(v.area?' · '+esc(v.area):'')+'</small>')+
-      td('<b>'+esc(v.cat)+'</b>: '+esc(v.note)+(v.critName?'<br><small>Tiêu chí: '+esc(v.critName)+'</small>':''))+td(SEV[v.sev][0],'c')+
+      td('<b>'+esc(v.cat)+'</b>: '+esc(v.note)+(v.critName?'<br><small>Tiêu chí: '+esc(v.critName)+'</small>':'')+repeatTags(v).map(function(t){return '<br><b>'+t+'</b>'}).join(''))+td(SEV[v.sev][0],'c')+
       td(esc((v.san||[]).map(sanText).join('; ')||v.act)+(v.actNote?'<br><small>'+esc(v.actNote)+'</small>':''))+td(esc(v.by))+'</tr>'}).join('');
     var now=new Date(nowMs());
     return {count:rows.length,wait:wait,html:'<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>Che-tai-'+month+'</title><style>'+
       '@page{size:A4 landscape;margin:12mm}*{box-sizing:border-box}body{font:11.5pt/1.4 "Times New Roman",Times,serif;color:#000;margin:0;padding:12px}'+
       '.top{display:flex;justify-content:space-between;text-align:center;font-weight:bold;font-size:11pt}h1{text-align:center;font-size:15pt;margin:16px 0 2px}.sub{text-align:center;font-style:italic;margin-bottom:10px}h2{font-size:12pt;margin:14px 0 6px}'+
       'table{width:100%;border-collapse:collapse;font-size:10.5pt}th,td{border:1px solid #000;padding:4px 6px;vertical-align:top;text-align:left}th{background:#e8eef6;text-align:center;-webkit-print-color-adjust:exact;print-color-adjust:exact}thead{display:table-header-group}tr{page-break-inside:avoid}.c{text-align:center}.r{text-align:right;white-space:nowrap}small{font-size:9.5pt}'+
-      '.ky{display:flex;margin-top:22px;text-align:center;page-break-inside:avoid}.ky>div{flex:1}.ky b{display:block}.ky i{display:block;font-size:10.5pt}.ky .ten{margin-top:80px;font-weight:bold}</style></head><body>'+
+      '.ky{display:flex;margin-top:12px;text-align:center;page-break-inside:avoid}.ky>div{flex:1}.ky b{display:block}.ky i{display:block;font-size:10.5pt}.ky .ten{margin-top:56px;font-weight:bold}</style></head><body>'+
       '<div class="top"><div>TẬP ĐOÀN HƯNG THỊNH<br>——————</div><div>CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM<br>Độc lập - Tự do - Hạnh phúc<br>——————</div></div>'+
       '<h1>BẢNG TỔNG HỢP CHẾ TÀI VI PHẠM</h1><div class="sub">Tháng '+m[1]+' năm '+m[0]+'</div>'+
       '<h2>I. Tổng hợp theo người vi phạm</h2><table><thead><tr><th style="width:34px">STT</th><th>Họ và tên</th><th>Bộ phận</th><th style="width:52px">Số lỗi</th><th>Hình thức chế tài</th><th style="width:105px">Trừ tiền</th><th style="width:62px">Trừ KPI (điểm)</th><th style="width:100px">Người vi phạm ký</th></tr></thead><tbody>'+sumRows+
@@ -3841,7 +4001,7 @@ function evcToday(){
       '<h2>II. Chi tiết vi phạm</h2><table><thead><tr><th style="width:34px">STT</th><th style="width:88px">Thời điểm</th><th style="width:150px">Người vi phạm</th><th>Nội dung vi phạm</th><th style="width:72px">Mức độ</th><th style="width:170px">Chế tài</th><th style="width:100px">Người ghi nhận</th></tr></thead><tbody>'+det+'</tbody></table>'+
       (wait?'<p><i>Còn '+wait+' phiếu trong tháng chờ xử lý, chưa đưa vào bảng này.</i></p>':'')+
       '<div class="ky"><div><i>&nbsp;</i><b>NGƯỜI LẬP</b><i>(Ký, ghi rõ họ tên)</i><div class="ten">'+esc(S.user.name)+'</div></div>'+
-      '<div><i>Ngày '+two(now.getDate())+' tháng '+two(now.getMonth()+1)+' năm '+now.getFullYear()+'</i><b>BAN LÃNH ĐẠO DUYỆT</b><i>(Ký, ghi rõ họ tên, đóng dấu)</i></div></div></body></html>'};
+      '<div data-lead><i>Ngày '+two(now.getDate())+' tháng '+two(now.getMonth()+1)+' năm '+now.getFullYear()+'</i><b>BAN LÃNH ĐẠO DUYỆT</b><i>(Ký, ghi rõ họ tên, đóng dấu)</i></div></div></body></html>'};
   }
   window.vpSanHtml=sanDoc;
   window.vpPdf=function(){
@@ -3850,7 +4010,7 @@ function evcToday(){
     if(!doc.count)return toast('⚠️ Tháng này chưa có phiếu nào đã kết luận chế tài');
     var w=window.open('','_blank');if(!w)return toast('⚠️ Trình duyệt chặn cửa sổ in — cho phép cửa sổ bật lên rồi thử lại');
     w.document.write(doc.html);w.document.close();
-    setTimeout(function(){try{w.focus();w.print()}catch(e){}},500);
+    window.sigDocPrint?sigDocPrint(w):setTimeout(function(){try{w.focus();w.print()}catch(e){}},500);
     toast(doc.wait?'Còn '+doc.wait+' phiếu chờ xử lý, chưa có trong bảng':'Chọn "Lưu dưới dạng PDF" trong hộp thoại in');
   };
 
@@ -3876,13 +4036,13 @@ function evcToday(){
     var opt=function(list,cur){return list.map(function(x){return '<option value="'+esc(x[0])+'"'+(x[0]===cur?' selected':'')+'>'+esc(x[1])+'</option>'}).join('')};
     var uopts={};rows.forEach(function(v){uopts[v.unitId]=v.unitName});
     host.innerHTML=head+'Tháng '+m[1]+'/'+m[0]+(canMng()?'':' · phiếu bạn đã lập')+'</span></div>'+
-      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">'+(canDo()?'<button class="btn btn-pri" onclick="vpNew()">🚨 Ghi nhận vi phạm</button>':'')+(canMng()?'<button class="btn btn-ghost" onclick="vpPdf()">🖨️ Xuất PDF chế tài</button><button class="btn btn-ghost" onclick="vpExcel()">⬇️ Xuất Excel tháng</button>':'')+'</div>'+
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">'+(canDo()?'<button class="btn btn-pri" onclick="vpNew()">🚨 Ghi nhận vi phạm</button>':'')+(canMng()?'<button class="btn btn-ghost" onclick="vpTips()">💡 Gợi ý cải thiện</button><button class="btn btn-ghost" onclick="vpPdf()">🖨️ Xuất PDF chế tài</button><button class="btn btn-ghost" onclick="vpExcel()">⬇️ Xuất Excel tháng</button>':'')+'</div>'+
       (canMng()?table('Theo bộ phận','Bộ phận',tally(rows,function(v){return v.unitName}))+table('Theo người vi phạm','Người vi phạm',tally(rows,whoKey))+table('Theo tiêu chí đánh giá','Tiêu chí',tally(rows,critKey)):'')+
       '<div class="card"><div class="card-title">Danh sách phiếu ('+shown.length+')<span style="flex:1"></span></div><div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">'+
       '<select aria-label="Lọc bộ phận" style="'+inp+';width:auto" onchange="vpFilter(\'u\',this.value)">'+opt([['','Mọi bộ phận']].concat(Object.keys(uopts).map(function(k){return [k,uopts[k]]})),flt.u)+'</select>'+
       '<select aria-label="Lọc trạng thái" style="'+inp+';width:auto" onchange="vpFilter(\'s\',this.value)">'+opt([['','Mọi trạng thái'],['new','Chờ xử lý'],['done','Đã xử lý'],['cancel','Đã huỷ']],flt.s)+'</select></div>'+
       (shown.map(function(v){return '<button type="button" class="vp-row" data-id="'+esc(v.id)+'" onclick="vpOpen(this.dataset.id)" style="display:block;width:100%;text-align:left;background:none;border:0;border-top:1px solid var(--border);padding:10px 0;cursor:pointer;font:inherit;color:inherit">'+
-        '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><b>'+when(v.at)+'</b>'+badge(SEV[v.sev][0],SEV[v.sev][1],SEV[v.sev][2])+badge(STT[v.st][0],STT[v.st][1])+'<span style="color:var(--muted)">📷 '+v.ph+'</span></div>'+
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><b>'+when(v.at)+'</b>'+badge(SEV[v.sev][0],SEV[v.sev][1],SEV[v.sev][2])+badge(STT[v.st][0],STT[v.st][1])+repeatTags(v).map(function(t){return badge('⚠️ '+t,'#713f12','#fde68a')}).join('')+'<span style="color:var(--muted)">📷 '+v.ph+'</span></div>'+
         '<div>'+esc(v.unitName)+(v.area?' · '+esc(v.area):'')+' · <b>'+esc(who(v))+'</b></div><div style="color:var(--muted)">'+esc(v.cat)+': '+esc(v.note.slice(0,120))+' — ghi bởi '+esc(v.by)+'</div></button>'}).join('')||'<div style="color:var(--muted)">Chưa có phiếu trong tháng này.</div>')+'</div>';
   }
   window.renderVP=render;
@@ -3956,8 +4116,8 @@ function evcToday(){
     add('Theo người',sum(whoKey,'Người vi phạm'),[36,8,8,12,14,12,14,15]);
     add('Theo bộ phận',sum(function(v){return v.unitName},'Bộ phận'),[30,8,8,12,14,12,14,15]);
     add('Theo tiêu chí',sum(critKey,'Tiêu chí đánh giá'),[55,8,8,12,14,12,14,15]);
-    add('Chi tiết',[['Mã phiếu','Thời điểm','Bộ phận','Vị trí','Người vi phạm','Loại lỗi','Mức độ','Mô tả','Số ảnh','Người ghi','Trạng thái','Hình thức xử lý','Ghi chú / lý do huỷ','Người kết luận','Lúc kết luận','Tiêu chí đánh giá','Trừ tiền (đ)','Trừ KPI (điểm)']].concat(rows.map(function(v){
-      return [v.id,when(v.at),v.unitName,v.area,who(v),v.cat,SEV[v.sev][0],v.note,v.ph,v.by,STT[v.st][0],v.act||'',v.actNote||'',v.actBy||'',v.actAt?when(v.actAt):'',v.critName||'',sanSum(v,'money'),sanSum(v,'kpi')]})),[20,17,22,18,24,22,13,50,7,20,12,30,26,18,17,45,13,15]);
+    add('Chi tiết',[['Mã phiếu','Thời điểm','Bộ phận','Vị trí','Người vi phạm','Loại lỗi','Mức độ','Mô tả','Số ảnh','Người ghi','Trạng thái','Hình thức xử lý','Ghi chú / lý do huỷ','Người kết luận','Lúc kết luận','Tiêu chí đánh giá','Trừ tiền (đ)','Trừ KPI (điểm)','Lặp lại trong 3 tháng']].concat(rows.map(function(v){
+      return [v.id,when(v.at),v.unitName,v.area,who(v),v.cat,SEV[v.sev][0],v.note,v.ph,v.by,STT[v.st][0],v.act||'',v.actNote||'',v.actBy||'',v.actAt?when(v.actAt):'',v.critName||'',sanSum(v,'money'),sanSum(v,'kpi'),repeatTags(v).join('; ')]})),[20,17,22,18,24,22,13,50,7,20,12,30,26,18,17,45,13,15,34]);
     X.writeFile(wb,'ViPham-'+S.month+'.xlsx',{compression:true});
   };
 
@@ -4207,7 +4367,7 @@ function evcToday(){
     var body=R.units.filter(function(u){return u.rows.length}).map(function(u){var t=totals(u.rows);
       return '<tr class="u"><td colspan="12">'+esc(u.name)+'</td></tr>'+u.rows.map(function(o){var c=cells(o);return '<tr><td class="c">'+(++stt)+'</td><td>'+c[0]+'</td><td class="c">'+c[1]+'</td>'+c.slice(2).map(function(x){return '<td class="r">'+x+'</td>'}).join('')+'</tr>'}).join('')+
         '<tr class="s"><td colspan="10" class="r">Cộng đơn vị</td><td class="r">'+money(t.inVal)+'</td><td class="r">'+money(t.val)+'</td></tr>'}).join('')||'<tr><td colspan="12" class="c">Không có tồn kho hoặc phát sinh trong kỳ</td></tr>';
-    var ky=function(title,name,extra){return '<div><i>'+(extra||'&nbsp;')+'</i><b>'+title+'</b><i>(Ký, ghi rõ họ tên'+(extra?', đóng dấu':'')+')</i><div class="ten">'+esc(name||'')+'</div></div>'};
+    var ky=function(title,name,extra){return '<div'+(extra?' data-lead':'')+'><i>'+(extra||'&nbsp;')+'</i><b>'+title+'</b><i>(Ký, ghi rõ họ tên'+(extra?', đóng dấu':'')+')</i><div class="ten">'+esc(name||'')+'</div></div>'};
     return '<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>NXT-'+R.from+'-'+R.to+'</title><style>'+
       '@page{size:A4 landscape;margin:0}*{box-sizing:border-box}body{font:11pt/1.22 "Times New Roman",Times,serif;color:#000;margin:0;padding:0 11mm}'+
       '.top{display:flex;justify-content:space-between;text-align:center;font-weight:bold;font-size:10pt}h1{text-align:center;font-size:13.5pt;margin:8px 0 1px}.sub{text-align:center;font-style:italic;margin-bottom:6px}'+
@@ -4228,7 +4388,7 @@ function evcToday(){
     if(!ST.res||ST.busy)return;
     var w=window.open('','_blank');if(!w)return toast('⚠️ Trình duyệt chặn cửa sổ in — cho phép cửa sổ bật lên rồi thử lại');
     w.document.write(pdfHtml());w.document.close();
-    setTimeout(function(){try{w.focus();w.print()}catch(e){}},500);
+    window.sigDocPrint?sigDocPrint(w):setTimeout(function(){try{w.focus();w.print()}catch(e){}},500);
   };
 
   /* ---------- nút mở: Tổng quan và tab Kho ---------- */
@@ -4251,6 +4411,201 @@ function evcToday(){
     }catch(e){console.warn('nxt tab btn',e)}
     return r;
   };
+})();
+</script>
+<script id="patch-sig">
+/* ===================== 88 — Chữ ký duyệt của lãnh đạo =====================
+   - Ký tay trên màn hình hoặc tải ảnh chữ ký lên (tự xoá nền giấy, giữ màu mực).
+   - Chữ ký CHỈ lưu trên thiết bị này, theo từng tài khoản, KHÔNG đồng bộ lên máy chủ.
+   - Chỉ chèn vào bản in khi chính tài khoản đó đang đăng nhập và bấm "Ký duyệt". */
+(function(){
+  function leader(){return !!S.user&&(!!S.user.isAdmin||S.user.role==='admin'||S.user.role==='manager')}
+  function key(){return 'dg2_sigL_'+S.user.id}
+  function load(){try{var o=JSON.parse(localStorage.getItem(key())||'null');return o&&/^data:image\/png;base64,/.test(o.img)?o:null}catch(e){return null}}
+  window.sigMine=function(){return leader()?load():null};
+
+  /* ---------- tách nét mực khỏi nền giấy ----------
+     Ước lượng màu giấy theo từng ô (chịu được ảnh chụp bị bóng, ngả vàng),
+     điểm ảnh khác màu giấy đủ nhiều mới giữ lại, giữ nguyên màu mực. */
+  function extract(src,strength){
+    var W=src.width,H=src.height,g=src.getContext('2d'),data=g.getImageData(0,0,W,H),d=data.data;
+    var C=Math.max(16,Math.round(Math.max(W,H)/24)),nx=Math.ceil(W/C),ny=Math.ceil(H/C),bg=[];
+    for(var cy=0;cy<ny;cy++)for(var cx=0;cx<nx;cx++){
+      var px=[];
+      for(var y=cy*C;y<Math.min(H,(cy+1)*C);y+=2)for(var x=cx*C;x<Math.min(W,(cx+1)*C);x+=2){var i=(y*W+x)*4;px.push([d[i]+d[i+1]+d[i+2],d[i],d[i+1],d[i+2]])}
+      px.sort(function(a,b){return b[0]-a[0]});
+      /* giấy = nhóm điểm sáng của ô, bỏ 5% sáng nhất (loá) */
+      var a=Math.floor(px.length*0.05),b=Math.max(a+1,Math.floor(px.length*0.35)),s=[0,0,0];
+      for(var k=a;k<b;k++){s[0]+=px[k][1];s[1]+=px[k][2];s[2]+=px[k][3]}
+      bg.push([s[0]/(b-a),s[1]/(b-a),s[2]/(b-a)]);
+    }
+    /* ô bị mực phủ kín thì lấy màu giấy của ô sáng hơn xung quanh */
+    var fix=bg.map(function(c,n){
+      var x=n%nx,y=(n-x)/nx,best=c;
+      for(var j=-1;j<=1;j++)for(var i=-1;i<=1;i++){var q=x+i,r=y+j;if(q<0||r<0||q>=nx||r>=ny)continue;var o=bg[r*nx+q];if(o[0]+o[1]+o[2]>best[0]+best[1]+best[2]+60)best=o}
+      return best;
+    });
+    function paper(x,y,ch){
+      var fx=Math.max(0,Math.min(nx-1,x/C-0.5)),fy=Math.max(0,Math.min(ny-1,y/C-0.5)),x0=fx|0,y0=fy|0,x1=Math.min(nx-1,x0+1),y1=Math.min(ny-1,y0+1),tx=fx-x0,ty=fy-y0;
+      return (fix[y0*nx+x0][ch]*(1-tx)+fix[y0*nx+x1][ch]*tx)*(1-ty)+(fix[y1*nx+x0][ch]*(1-tx)+fix[y1*nx+x1][ch]*tx)*ty;
+    }
+    var lo=strength,hi=strength+45,alpha=new Uint8Array(W*H);
+    for(var y2=0;y2<H;y2++)for(var x2=0;x2<W;x2++){
+      var p=(y2*W+x2)*4,n=[0,0,0],diff=0;
+      for(var c=0;c<3;c++){n[c]=Math.min(255,d[p+c]*255/Math.max(1,paper(x2,y2,c)));diff=Math.max(diff,255-n[c])}
+      var al=diff<=lo?0:diff>=hi?255:Math.round((diff-lo)*255/(hi-lo));
+      d[p]=n[0];d[p+1]=n[1];d[p+2]=n[2];d[p+3]=al;alpha[y2*W+x2]=al;
+    }
+    /* bỏ chấm bụi: cụm nét quá nhỏ */
+    var seen=new Uint8Array(W*H),minSize=Math.max(6,Math.round(W*H/60000)),x0b=W,y0b=H,x1b=-1,y1b=-1,ink=0;
+    for(var s0=0;s0<W*H;s0++){
+      if(seen[s0]||alpha[s0]<40)continue;
+      var stack=[s0],comp=[];seen[s0]=1;
+      while(stack.length){
+        var q0=stack.pop();comp.push(q0);var qx=q0%W,qy=(q0-qx)/W;
+        for(var dy=-1;dy<=1;dy++)for(var dx=-1;dx<=1;dx++){var ax=qx+dx,ay=qy+dy;if(ax<0||ay<0||ax>=W||ay>=H)continue;var t=ay*W+ax;if(!seen[t]&&alpha[t]>=40){seen[t]=1;stack.push(t)}}
+      }
+      if(comp.length<minSize){comp.forEach(function(t){d[t*4+3]=0});continue}
+      ink+=comp.length;
+      comp.forEach(function(t){var tx2=t%W,ty2=(t-tx2)/W;if(tx2<x0b)x0b=tx2;if(tx2>x1b)x1b=tx2;if(ty2<y0b)y0b=ty2;if(ty2>y1b)y1b=ty2});
+    }
+    if(x1b<0)return null;
+    var full=document.createElement('canvas');full.width=W;full.height=H;full.getContext('2d').putImageData(data,0,0);
+    var pad=6;x0b=Math.max(0,x0b-pad);y0b=Math.max(0,y0b-pad);x1b=Math.min(W-1,x1b+pad);y1b=Math.min(H-1,y1b+pad);
+    var w=x1b-x0b+1,h=y1b-y0b+1,k2=Math.min(1,600/w,300/h),out=document.createElement('canvas');
+    out.width=Math.max(1,Math.round(w*k2));out.height=Math.max(1,Math.round(h*k2));
+    out.getContext('2d').drawImage(full,x0b,y0b,w,h,0,0,out.width,out.height);
+    return {url:out.toDataURL('image/png'),cover:ink/(w*h)};
+  }
+  window.sigExtract=extract;
+
+  /* ---------- cửa sổ cài đặt ---------- */
+  var F=null;
+  function $(id){return document.getElementById(id)}
+  window.sigOpen=function(){
+    if(!leader())return toast('🔒 Chỉ tài khoản quản trị hoặc lãnh đạo có chữ ký duyệt');
+    var cur=load();F={src:null,img:cur?cur.img:'',mode:'up',ink:false,color:'#1d4ed8'};
+    var o=$('sigMineBox');if(o)o.remove();
+    o=document.createElement('div');o.id='sigMineBox';o.className='no-print';
+    o.style.cssText='position:fixed;inset:0;z-index:9600;background:rgba(15,23,42,.6);display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:12px';
+    var inp='width:100%;padding:9px 10px;border:1px solid var(--border);border-radius:8px;font:inherit;background:#fff',lab='display:block;font-weight:700;font-size:13px;margin:10px 0 4px';
+    o.innerHTML='<div class="card" style="max-width:520px;width:100%;margin:auto"><div class="card-title">✍️ Chữ ký duyệt của tôi<span style="flex:1"></span><button type="button" class="btn btn-ghost btn-sm" data-x aria-label="Đóng">✕</button></div>'+
+      '<label style="'+lab+'" for="sigMName">Họ tên in dưới chữ ký</label><input id="sigMName" style="'+inp+'" maxlength="60" value="'+esc(cur?cur.name:S.user.name)+'">'+
+      '<div style="display:flex;gap:8px;margin:12px 0 8px"><button type="button" class="btn btn-sm" data-m="up">📁 Tải ảnh chữ ký</button><button type="button" class="btn btn-sm" data-m="draw">✍️ Ký trên màn hình</button></div>'+
+      '<div id="sigUp"><label class="btn btn-ghost btn-sm" style="cursor:pointer">Chọn ảnh (ảnh chụp hoặc ảnh quét)<input type="file" id="sigFile" accept="image/*" style="display:none"></label>'+
+        '<div id="sigTune" style="display:none;margin-top:8px;font-size:13px">Độ tẩy nền <input type="range" id="sigStr" min="12" max="120" value="45" style="vertical-align:middle;width:200px"><div style="color:var(--muted)">Còn vệt giấy thì kéo sang phải, mất nét thì kéo sang trái.</div></div></div>'+
+      '<div id="sigDraw" style="display:none"><canvas id="sigMPad" width="900" height="360" style="width:100%;border:1px dashed #94a3b8;border-radius:8px;background:#fff;touch-action:none;cursor:crosshair"></canvas>'+
+        '<div style="display:flex;gap:10px;align-items:center;margin-top:6px;font-size:13px"><label><input type="radio" name="sigC" value="#1d4ed8" checked> Mực xanh</label><label><input type="radio" name="sigC" value="#111827"> Mực đen</label><span style="flex:1"></span><button type="button" class="btn btn-ghost btn-sm" id="sigClear">Ký lại</button></div></div>'+
+      '<div style="'+lab+'">Xem trước (ô ca-rô là phần trong suốt)</div><div id="sigPrev" style="min-height:110px;display:flex;align-items:center;justify-content:center;border:1px solid var(--border);border-radius:8px;background:repeating-conic-gradient(#e2e8f0 0 25%,#fff 0 50%) 0 0/16px 16px"></div>'+
+      '<div style="font-size:12px;color:var(--muted);margin-top:8px">Chữ ký chỉ lưu trên thiết bị này, không gửi lên máy chủ. Dùng máy khác thì cài đặt lại. Chỉ chèn vào bản in khi bạn đăng nhập và bấm "Ký duyệt".</div>'+
+      '<div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="btn btn-pri" style="flex:1" id="sigOk">Lưu chữ ký</button>'+(cur?'<button type="button" class="btn btn-ghost" id="sigDel">Xoá chữ ký</button>':'')+'</div></div>';
+    document.body.appendChild(o);
+    o.querySelector('[data-x]').onclick=close;
+    o.querySelectorAll('[data-m]').forEach(function(b){b.onclick=function(){mode(b.dataset.m)}});
+    $('sigFile').onchange=function(){pick(this)};
+    $('sigStr').oninput=function(){run()};
+    $('sigClear').onclick=clearPad;
+    o.querySelectorAll('[name=sigC]').forEach(function(r){r.onchange=function(){F.color=r.value}});
+    $('sigOk').onclick=save;
+    if($('sigDel'))$('sigDel').onclick=function(){try{localStorage.removeItem(key())}catch(e){}close();toast('Đã xoá chữ ký trên máy này')};
+    pad();mode('up');preview();
+  };
+  function close(){var o=$('sigMineBox');if(o)o.remove();F=null}
+  function mode(m){
+    F.mode=m;$('sigUp').style.display=m==='up'?'':'none';$('sigDraw').style.display=m==='draw'?'':'none';
+    document.querySelectorAll('#sigMineBox [data-m]').forEach(function(b){b.className='btn btn-sm '+(b.dataset.m===m?'btn-pri':'btn-ghost')});
+  }
+  function preview(){
+    var h=$('sigPrev');if(!h)return;
+    h.innerHTML=F.img?'<img alt="Chữ ký" src="'+F.img+'" style="max-width:100%;max-height:140px">':'<span style="color:var(--muted);background:#fff;padding:2px 8px">Chưa có chữ ký</span>';
+  }
+  function pick(el){
+    var file=el.files&&el.files[0];el.value='';if(!file)return;
+    var f=F,url=URL.createObjectURL(file),im=new Image();
+    im.onload=function(){
+      URL.revokeObjectURL(url);if(F!==f)return;
+      var k=Math.min(1,1200/Math.max(im.width,im.height)),c=document.createElement('canvas');
+      c.width=Math.max(1,Math.round(im.width*k));c.height=Math.max(1,Math.round(im.height*k));
+      var g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.drawImage(im,0,0,c.width,c.height);
+      F.src=c;$('sigTune').style.display='';run();
+    };
+    im.onerror=function(){URL.revokeObjectURL(url);toast('⚠️ Không đọc được ảnh này. Hãy dùng ảnh JPG hoặc PNG.')};
+    im.src=url;
+  }
+  function run(){
+    if(!F||!F.src)return;
+    var r=extract(F.src,+$('sigStr').value);
+    F.img=r?r.url:'';preview();
+    if(!r)toast('⚠️ Không thấy nét ký, kéo độ tẩy nền sang trái hoặc chụp rõ hơn');
+    else if(r.cover>0.45)toast('⚠️ Nền chưa sạch, kéo độ tẩy nền sang phải hoặc chụp trên giấy trắng, đủ sáng');
+  }
+  function pad(){
+    var c=$('sigMPad'),g=c.getContext('2d'),down=false,last=null;
+    function pos(e){var r=c.getBoundingClientRect();return [(e.clientX-r.left)*c.width/r.width,(e.clientY-r.top)*c.height/r.height]}
+    function line(a,b){g.strokeStyle=F.color;g.lineWidth=7;g.lineCap='round';g.lineJoin='round';g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke()}
+    c.onpointerdown=function(e){e.preventDefault();down=true;last=pos(e);try{c.setPointerCapture(e.pointerId)}catch(x){}line(last,[last[0]+.1,last[1]])};
+    c.onpointermove=function(e){if(!down)return;var p=pos(e);line(last,p);last=p;F.ink=true};
+    c.onpointerup=c.onpointercancel=function(){
+      if(!down)return;down=false;if(!F.ink)return;
+      F.img=crop(c);preview();
+    };
+  }
+  function crop(c){
+    var d=c.getContext('2d').getImageData(0,0,c.width,c.height).data,x0=c.width,y0=c.height,x1=0,y1=0;
+    for(var y=0;y<c.height;y++)for(var x=0;x<c.width;x++)if(d[(y*c.width+x)*4+3]>40){if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y}
+    x0=Math.max(0,x0-6);y0=Math.max(0,y0-6);var w=Math.min(c.width,x1+7)-x0,h=Math.min(c.height,y1+7)-y0,k=Math.min(1,600/w,300/h),o=document.createElement('canvas');
+    o.width=Math.max(1,Math.round(w*k));o.height=Math.max(1,Math.round(h*k));o.getContext('2d').drawImage(c,x0,y0,w,h,0,0,o.width,o.height);
+    return o.toDataURL('image/png');
+  }
+  function clearPad(){var c=$('sigMPad');c.getContext('2d').clearRect(0,0,c.width,c.height);F.ink=false;F.img='';preview()}
+  function save(){
+    var name=$('sigMName').value.trim();
+    if(!F.img)return toast('⚠️ Chưa có chữ ký');
+    if(!name)return toast('⚠️ Nhập họ tên');
+    try{localStorage.setItem(key(),JSON.stringify({img:F.img,name:name,at:nowISO()}))}catch(e){return toast('⚠️ Máy hết dung lượng, không lưu được chữ ký')}
+    close();toast('✅ Đã lưu chữ ký trên máy này');
+  }
+
+  /* ---------- in: lãnh đạo có chữ ký thì xem trước rồi chọn ký hay không ---------- */
+  window.sigDocPrint=function(w,delay){
+    var mine=window.sigMine(),slots=mine?w.document.querySelectorAll('[data-lead]'):[];
+    if(!slots.length){setTimeout(function(){try{w.focus();w.print()}catch(e){}},delay||500);return}
+    var doc=w.document,two=function(n){return ('0'+n).slice(-2)};
+    var st=doc.createElement('style');
+    st.textContent='.sigbar{position:fixed;left:0;right:0;bottom:0;z-index:9;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;padding:10px;background:#0f172a;font-family:Arial,sans-serif}.sigbar button{font-size:15px;padding:10px 16px;border-radius:8px;border:0;cursor:pointer;font-weight:bold;background:#fff;color:#0f172a}.sigbar button.p{background:#2563eb;color:#fff}body{padding-bottom:80px!important}@media print{.sigbar{display:none!important}body{padding-bottom:0!important}}';
+    doc.head.appendChild(st);
+    var bar=doc.createElement('div');bar.className='sigbar';
+    function btn(text,cls,fn){var b=doc.createElement('button');b.type='button';b.textContent=text;b.className=cls;b.onclick=fn;bar.appendChild(b);return b}
+    var signed=[];
+    function unsign(){signed.forEach(function(x){x.remove()});signed=[];Array.prototype.forEach.call(slots,function(s){var t=s.querySelector('.ten');if(t)t.style.display=''})}
+    function sign(){
+      unsign();var n=new Date(nowMs());
+      Array.prototype.forEach.call(slots,function(s){
+        var box=doc.createElement('div'),ten=s.querySelector('.ten');
+        box.className='signed';box.style.cssText='margin-top:4px;text-align:center;font-weight:normal';
+        var img=doc.createElement('img');img.src=mine.img;img.alt='Chữ ký';img.style.cssText='display:block;margin:0 auto;max-height:52px;max-width:180px;width:auto;-webkit-print-color-adjust:exact;print-color-adjust:exact';
+        var nm=doc.createElement('div');nm.style.fontWeight='bold';nm.textContent=mine.name;
+        var tm=doc.createElement('div');tm.style.cssText='font-size:8.5pt;font-style:italic;color:#475569';tm.textContent='Ký trên phần mềm lúc '+two(n.getHours())+':'+two(n.getMinutes())+' '+two(n.getDate())+'/'+two(n.getMonth()+1)+'/'+n.getFullYear();
+        box.appendChild(img);box.appendChild(nm);box.appendChild(tm);
+        if(ten)ten.style.display='none';
+        s.appendChild(box);signed.push(box);
+      });
+    }
+    btn('✍️ Ký duyệt'+(slots.length>1?' ('+slots.length+' chỗ)':''),'p',function(){sign()});
+    btn('Bỏ chữ ký','',unsign);
+    btn('🖨️ In / Lưu PDF','',function(){w.focus();w.print()});
+    doc.body.appendChild(bar);
+    try{w.focus()}catch(e){}
+  };
+
+  /* ---------- menu ---------- */
+  var si=sideItems;
+  sideItems=function(){
+    var t=si.apply(this,arguments);
+    if(leader())t.push({k:'sig',sec:t.length?t[t.length-1].sec:'',lbl:'Chữ ký duyệt của tôi',ic:'ti-signature',go:'sigOpen()'});
+    return t;
+  };
+  if(S.user){try{renderSide()}catch(e){}}
 })();
 </script>
 <script id="patch-flk">
